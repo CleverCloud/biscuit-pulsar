@@ -46,8 +46,10 @@ Two server-side providers plugged into the broker/proxy via `broker.conf`, plus 
   `AuthorizationProviderBiscuit` reads that same static field, so the authentication provider must be
   initialized before authorization is used (tests do this explicitly, see `authedBiscuit()` helpers).
 - `authenticate()` verifies the signature against the root key, checks revocation ids, and returns the
-  role string `"biscuit:<b64url token>"`. That `biscuit:` prefix is the contract between the two
-  providers: authorization re-parses the token from the role.
+  role string `"biscuit:<revocation id of the last block, lowercase hex>"` (`role(Biscuit)`). Pulsar logs
+  roles, returns them in topic stats and compares them with `proxyRoles`, so a role must never carry the
+  token. That `biscuit:` prefix is the contract between the two providers: authorization reads the token
+  from the `AuthenticationDataSource` it is given and checks that the role names it.
 - If `biscuitSupportJWT=true`, a biscuit parse failure falls back to Pulsar's
   `AuthenticationProviderToken` (JWT), so both token types can coexist.
 - Revocation list is loaded once at startup from `/etc/biscuit/revocation_list.hex.conf` (one hex id
@@ -62,7 +64,10 @@ Every `allow*Async` call funnels through the private `authorize(...)` method, wh
 
 1. If the role does not start with `biscuit:`, delegates to Pulsar's `PulsarAuthorizationProvider`
    (`defaultProvider`) so non-biscuit roles keep working.
-2. Otherwise builds a biscuit `Authorizer` from the token and adds, in order: `set_time()`, the
+2. Otherwise reads the token from the authentication data (`biscuitOf`: command data or the
+   `Authorization` header) and answers `false` when there is none or when it is not the token the role
+   names (a proxy that does not forward its client's credentials). Then builds a biscuit `Authorizer`
+   from the token and adds, in order: `set_time()`, the
    mandatory `check if right("admin")`, the request-specific facts, rules and checks, then `allow()`,
    and runs `authorize(runLimits)`.
 3. On datalog failure, optionally falls back to `isSuperUser` (itself a biscuit authorization with no

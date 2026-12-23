@@ -34,6 +34,9 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
 
     final static String BISCUIT = "token";
 
+    /** Prefix of the role of a client authenticated with a biscuit. */
+    final static String ROLE_PREFIX = "biscuit:";
+
     final static String CONF_BISCUIT_PUBLIC_ROOT_KEY = "biscuitPublicRootKey";
     final static String CONF_BISCUIT_SUPPORT_JWT = "biscuitSupportJWT";
 
@@ -188,8 +191,21 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
         }
     }
 
+    /**
+     * The role of a client authenticated with {@code biscuit}: {@code biscuit:} followed by the revocation
+     * identifier of the token's last block, in lowercase hexadecimal.
+     *
+     * <p>Pulsar treats a role as a public name: it writes it in its logs, returns it in topic stats and compares it
+     * with {@code proxyRoles} and {@code superUserRoles}. A revocation identifier names one token and its
+     * attenuations without giving the means to use it, so the role never carries the token itself. The
+     * authorization provider reads the token from the authentication data of the request instead.</p>
+     */
+    static String role(Biscuit biscuit) {
+        List<RevocationIdentifier> identifiers = biscuit.revocation_identifiers();
+        return ROLE_PREFIX + HexFormat.of().formatHex(identifiers.get(identifiers.size() - 1).getBytes());
+    }
+
     private String parseBiscuit(final String biscuitB64Url) throws AuthenticationException {
-        log.trace("Biscuit to parse: {}", biscuitB64Url);
         try {
             Biscuit biscuit = Biscuit.from_b64url(biscuitB64Url, AuthenticationProviderBiscuit.rootKey);
             Set<String> biscuitRevocationIdentifiers = biscuit.revocation_identifiers().stream().map(RevocationIdentifier::serialize_b64url).collect(Collectors.toSet());
@@ -197,7 +213,7 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
                 throw new AuthenticationException("Biscuit has been revoked.");
             }
             log.trace("Deserialized biscuit");
-            return "biscuit:" + biscuitB64Url;
+            return role(biscuit);
         } catch (IllegalArgumentException | NoSuchAlgorithmException | SignatureException | InvalidKeyException |
                  Error e) {
             log.error("Error during parsing biscuit from b64, let's convert it to AuthenticationException", e);

@@ -1,5 +1,63 @@
 # Upgrading
 
+## From 4.0.x to 4.1.0
+
+4.1.0 changes the role of a client authenticated with a biscuit.
+
+Until 4.0.x the role was `biscuit:<token>`: the token itself. Pulsar treats a role as a public name. It writes
+it in the broker log at INFO level, returns it in topic stats (the `appId` of a consumer) and compares it with
+`proxyRoles`. Whoever could read the log of a broker, or the stats of a topic, could read the tokens of the
+clients named there and use them.
+
+From 4.1.0 the role is `biscuit:<revocation id>`: the revocation identifier of the token's last block, in
+lowercase hexadecimal. It names one token and gives no means to use it. The authorization provider reads the
+token from the authentication data of the connection or of the HTTP request, and refuses a request whose
+authentication data does not carry the token the role names.
+
+### Before you upgrade
+
+1. **`proxyRoles`**. If `broker.conf` lists the proxy as `proxyRoles=biscuit:<token of the proxy>`, it must
+   list the new role of that token. `biscuit inspect <file>` ([biscuit-cli](https://github.com/biscuit-auth/biscuit-cli))
+   prints one revocation id per block: take the one of the last block.
+
+   ```
+   proxyRoles=biscuit:<revocation id of the last block of the proxy's token>
+   ```
+
+   During a rolling upgrade, list both forms, separated by a comma, and remove the old one once every node
+   runs 4.1.0. Do the same for any other setting or tool of yours that compares a role with a fixed value.
+
+2. **Behind a Pulsar proxy, the client's token must reach the broker**: `forwardAuthorizationCredentials=true`
+   in `proxy.conf` and `authenticateOriginalAuthData=true` in `broker.conf`. Until 4.0.x a broker without
+   them authorized a proxied client on the role the proxy sent, which was the token. From 4.1.0 it refuses
+   the client and logs `the authentication data does not carry the biscuit of role [biscuit:…]`.
+
+3. **Upgrade the proxies and the brokers of a cluster together.** A proxy sends the role of its client to the
+   broker, and 4.0.x and 4.1.0 do not compute the same role for one token: while they differ, a proxied admin
+   request can be refused.
+
+### Upgrade a node
+
+Replace `biscuit-pulsar-4.0.x.jar` with `biscuit-pulsar-4.1.0.jar` in `pulsar/lib`; the other jars are
+unchanged. Restart the node, then check that its log names clients as `biscuit:` followed by 128 hexadecimal
+characters.
+
+### What changes for users
+
+Nothing for the clients: they send the same tokens and get the same rights.
+
+Logs and topic stats now show `biscuit:<revocation id>`. That id is the one to add to
+`/etc/biscuit/revocation_list.hex.conf` to revoke the token it names and every token attenuated from it.
+
+### After the upgrade
+
+The tokens that brokers on 4.0.x or earlier wrote in their logs are still there, and in whatever those logs
+were shipped to. Treat a token that appears in them as disclosed: issue a new one and revoke the old one.
+
+### Roll back
+
+Put the 4.0.x jar back, and the previous `proxyRoles` if you removed it.
+
 ## From 4.0.3 to 4.0.4
 
 4.0.4 has the same code as 4.0.3. Its pom no longer declares `mockito-core` (and through it `byte-buddy`) as

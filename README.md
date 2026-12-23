@@ -80,6 +80,18 @@ and revoke call (`pulsar-admin namespaces grant-permission`, `topics grant-permi
 permissions, and the batch calls on topics) answers `405 Method Not Allowed`, including for the cluster root
 token. Permission reads still answer.
 
+## Roles
+
+A client authenticated with a biscuit gets the role `biscuit:<revocation id>`: the revocation identifier of
+the last block of its token, in lowercase hexadecimal (128 characters). Pulsar writes roles in its logs and
+returns them in topic stats, so the role names the token and never carries it. `biscuit inspect <file>`
+([biscuit-cli](https://github.com/biscuit-auth/biscuit-cli)) prints the revocation ids of a token: use the last
+one where Pulsar wants a role, as in `proxyRoles`.
+
+The token itself is read from the authentication data of each request. Behind a Pulsar proxy it must reach the
+broker: set `forwardAuthorizationCredentials=true` in `proxy.conf` and `authenticateOriginalAuthData=true` in
+`broker.conf`.
+
 ## Revocation list
 
 Revoked biscuit must have their revocation ids contained in `/etc/biscuit/revocation_list.hex.conf`, one revocation per line in hexadecimals. [Here is an example](https://raw.githubusercontent.com/CleverCloud/biscuit-pulsar/master/src/test/resources/revocation_list.hex.conf).

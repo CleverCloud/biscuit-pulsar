@@ -32,6 +32,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -40,6 +41,7 @@ import java.util.stream.Stream;
 import static com.clevercloud.biscuitpulsar.formatter.BiscuitFormatter.namespaceFact;
 import static com.clevercloud.biscuitpulsar.formatter.BiscuitFormatter.topicVariableFact;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -214,6 +216,30 @@ public class PulsarBrokerIT {
             assertThrows(PulsarClientException.AuthorizationException.class, () -> client.newProducer(Schema.STRING).topic(OTHER_TOPIC).create());
             assertThrows(PulsarClientException.AuthorizationException.class, () -> client.newConsumer(Schema.STRING).topic(OTHER_TOPIC).subscriptionName("it").subscribe());
         }
+    }
+
+    /**
+     * Pulsar treats a role as a public name. The role of a biscuit client names its token (the revocation id of
+     * its last block) and is never the token: neither the topic stats nor the broker's log give a usable token.
+     */
+    @Test
+    public void roleNamesTheTokenWithoutCarryingIt() throws Exception {
+        List<RevocationIdentifier> ids = Biscuit.from_b64url(tenantToken, support.root.public_key()).revocation_identifiers();
+        String tenantRole = "biscuit:" + ids.get(ids.size() - 1).toHex().toLowerCase(Locale.ROOT);
+
+        try (PulsarClient client = client(tenantToken); PulsarAdmin tenant = admin(tenantToken)) {
+            try (Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(TOPIC).subscriptionName("role").subscribe()) {
+                assertEquals(tenantRole, tenant.topics().getStats(TOPIC).getSubscriptions().get("role").getConsumers().get(0).getAppId());
+            }
+            // allowed and refused requests, over the binary protocol and the admin API, all name the client in the log
+            tenant.topics().getList(NAMESPACE);
+            assertThrows(PulsarAdminException.NotAuthorizedException.class, () -> tenant.topics().getList(OTHER_NAMESPACE));
+            assertThrows(PulsarClientException.AuthorizationException.class, () -> client.newProducer(Schema.STRING).topic(OTHER_TOPIC).create());
+        }
+
+        String logs = pulsar.getLogs();
+        assertTrue(logs, logs.contains(tenantRole));
+        assertFalse(logs, logs.contains(tenantToken));
     }
 
     @Test

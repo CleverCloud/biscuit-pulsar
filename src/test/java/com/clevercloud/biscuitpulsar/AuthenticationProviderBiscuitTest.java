@@ -3,6 +3,7 @@ package com.clevercloud.biscuitpulsar;
 import org.apache.pulsar.broker.authentication.AuthenticationState;
 import org.biscuitsec.biscuit.crypto.KeyPair;
 import org.biscuitsec.biscuit.token.Biscuit;
+import org.biscuitsec.biscuit.token.RevocationIdentifier;
 import org.biscuitsec.biscuit.token.UnverifiedBiscuit;
 import org.biscuitsec.biscuit.token.builder.Block;
 import org.hamcrest.core.StringStartsWith;
@@ -12,11 +13,16 @@ import javax.naming.AuthenticationException;
 import javax.servlet.http.HttpServletRequest;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
 
 import static com.clevercloud.biscuitpulsar.BiscuitTestSupport.commandData;
 import static org.biscuitsec.biscuit.token.builder.Utils.fact;
 import static org.biscuitsec.biscuit.token.builder.Utils.s;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -46,6 +52,25 @@ public class AuthenticationProviderBiscuitTest {
 
         String subject = provider.authenticate(commandData(rightBiscuit(support.root).serialize_b64url()));
         assertThat(subject, new StringStartsWith("biscuit:"));
+
+        provider.close();
+    }
+
+    @Test
+    public void testRoleNamesTheTokenWithoutCarryingIt() throws Exception {
+        AuthenticationProviderBiscuit provider = support.authenticationProvider();
+        Biscuit root = support.adminBiscuit();
+        Biscuit attenuated = support.attenuate(root, "check if topic(\"tenant\", \"namespace\", \"topic\")");
+
+        String role = provider.authenticate(commandData(attenuated.serialize_b64url()));
+
+        // biscuit:<revocation id of the last block, lowercase hex>, as `biscuit inspect` prints it
+        List<RevocationIdentifier> ids = attenuated.revocation_identifiers();
+        assertEquals("biscuit:" + ids.get(ids.size() - 1).toHex().toLowerCase(Locale.ROOT), role);
+        assertFalse(role.contains(attenuated.serialize_b64url()));
+        // stable for a token, distinct from the token it attenuates
+        assertEquals(role, provider.authenticate(commandData(attenuated.serialize_b64url())));
+        assertNotEquals(role, provider.authenticate(commandData(root.serialize_b64url())));
 
         provider.close();
     }
