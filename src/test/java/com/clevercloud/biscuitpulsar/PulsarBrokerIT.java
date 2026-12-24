@@ -27,6 +27,12 @@ import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.utility.MountableFile;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
+import java.net.http.WebSocketHandshakeException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -34,6 +40,9 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -59,30 +68,56 @@ public class PulsarBrokerIT {
     private static final String OTHER_NAMESPACE = TENANT + "/other";
     private static final String TOPIC = "persistent://" + NAMESPACE + "/topic";
     private static final String OTHER_TOPIC = "persistent://" + OTHER_NAMESPACE + "/topic";
+    /** WebSocket producers have no schema: they get a topic of their own, away from the typed clients of {@link #TOPIC}. */
+    private static final String WEBSOCKET_TOPIC = TOPIC + "-websocket";
 
     private static final BiscuitTestSupport support = BiscuitTestSupport.randomRoot();
     private static PulsarContainer pulsar;
     private static String adminToken;
     private static String tenantToken;
+    /** Scoped like {@link #tenantToken}, for the WebSocket client. */
+    private static String webSocketToken;
     private static String revokedToken;
 
     @BeforeClass
     public static void startBroker() throws Exception {
         Biscuit root = support.adminBiscuit();
-        Biscuit tenant = support.attenuate(root, "check if " + namespaceFact(TENANT, "ns") + " or " + topicVariableFact(TENANT, "ns"));
+        String tenantScope = "check if " + namespaceFact(TENANT, "ns") + " or " + topicVariableFact(TENANT, "ns");
+        Biscuit tenant = support.attenuate(root, tenantScope);
+        // attenuated from the tenant's token and not from the root: see BiscuitTestSupport.attenuate
+        webSocketToken = support.attenuate(tenant, tenantScope).serialize_b64url();
         Biscuit revoked = support.adminBiscuit();
         adminToken = root.serialize_b64url();
         tenantToken = tenant.serialize_b64url();
         revokedToken = revoked.serialize_b64url();
         String revocationList = revoked.revocation_identifiers().stream().map(RevocationIdentifier::toHex).collect(Collectors.joining("\n")) + "\n";
 
+        pulsar = broker(support, adminToken, revocationList);
+        pulsar.start();
+
+        try (PulsarAdmin admin = admin(adminToken)) {
+            admin.tenants().createTenant(TENANT, TenantInfo.builder().allowedClusters(Set.of("standalone")).build());
+            admin.namespaces().createNamespace(NAMESPACE);
+            admin.namespaces().createNamespace(OTHER_NAMESPACE);
+            admin.topics().createNonPartitionedTopic(TOPIC);
+            admin.topics().createNonPartitionedTopic(OTHER_TOPIC);
+            admin.topics().createNonPartitionedTopic(WEBSOCKET_TOPIC);
+        }
+    }
+
+    /**
+     * A standalone broker of the image under test, not started yet, with the built jar and both providers, which
+     * trusts the root key of {@code support} and whose own client is {@code adminToken}.
+     */
+    static PulsarContainer broker(BiscuitTestSupport support, String adminToken, String revocationList) throws Exception {
         String image = System.getProperty("pulsar.image", "apachepulsar/pulsar:4.0.4");
         log.info("Starting {} with biscuit-pulsar from {}", image, System.getProperty("biscuitPulsar.jar"));
-        pulsar = new PulsarContainer(DockerImageName.parse(image).asCompatibleSubstituteFor("apachepulsar/pulsar"))
+        PulsarContainer pulsar = new PulsarContainer(DockerImageName.parse(image).asCompatibleSubstituteFor("apachepulsar/pulsar"))
                 .withEnv("PULSAR_PREFIX_authenticationEnabled", "true")
                 .withEnv("PULSAR_PREFIX_authenticationProviders", AuthenticationProviderBiscuit.class.getName())
                 .withEnv("PULSAR_PREFIX_authorizationEnabled", "true")
                 .withEnv("PULSAR_PREFIX_authorizationProvider", AuthorizationProviderBiscuit.class.getName())
+                .withEnv("PULSAR_PREFIX_webSocketServiceEnabled", "true")
                 .withEnv(brokerConf(AuthenticationProviderBiscuit.CONF_BISCUIT_PUBLIC_ROOT_KEY), support.publicKeyHex())
                 .withEnv(brokerConf(AuthenticationProviderBiscuit.CONF_BISCUIT_SUPPORT_JWT), "false")
                 // the values the README recommends, distinct from the built-in 20 ms so the wiring is observable
@@ -103,19 +138,11 @@ public class PulsarBrokerIT {
         for (Path jar : brokerLibJars()) {
             pulsar.withCopyFileToContainer(MountableFile.forHostPath(jar), "/pulsar/lib/" + jar.getFileName());
         }
-        pulsar.start();
-
-        try (PulsarAdmin admin = admin(adminToken)) {
-            admin.tenants().createTenant(TENANT, TenantInfo.builder().allowedClusters(Set.of("standalone")).build());
-            admin.namespaces().createNamespace(NAMESPACE);
-            admin.namespaces().createNamespace(OTHER_NAMESPACE);
-            admin.topics().createNonPartitionedTopic(TOPIC);
-            admin.topics().createNonPartitionedTopic(OTHER_TOPIC);
-        }
+        return pulsar;
     }
 
     /** The env var Pulsar's apply-config-from-env.py turns into {@code key=value} in standalone.conf. */
-    private static String brokerConf(String key) {
+    static String brokerConf(String key) {
         return "PULSAR_PREFIX_" + key;
     }
 
@@ -140,6 +167,102 @@ public class PulsarBrokerIT {
 
     private static PulsarClient client(String token) throws PulsarClientException {
         return PulsarClient.builder().serviceUrl(pulsar.getPulsarBrokerUrl()).authentication(new AuthenticationBiscuit(token)).build();
+    }
+
+    /**
+     * Whether the broker serves an admin GET sent the way a Pulsar proxy forwards one: with the token of its
+     * client, and in {@code X-Original-Principal} the role the proxy gave that client. Pulsar answers a refusal
+     * with 401 or 403, depending on its version and on the endpoint.
+     */
+    static boolean servedBehindAProxy(PulsarContainer pulsar, String path, String token, String originalPrincipal) throws Exception {
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(pulsar.getHttpServiceUrl() + path)).header("Authorization", "Bearer " + token);
+        if (originalPrincipal != null) {
+            request.header("X-Original-Principal", originalPrincipal);
+        }
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            int status = http.send(request.GET().build(), HttpResponse.BodyHandlers.discarding()).statusCode();
+            assertTrue("GET " + path + " answered " + status, Set.of(200, 401, 403).contains(status));
+            return status == 200;
+        }
+    }
+
+    /**
+     * Produces one message on {@code topic} through the broker's WebSocket service and returns its answer. The
+     * token goes in the {@code token} query parameter, which is all a browser can do, or in the
+     * {@code Authorization} header. A refused handshake fails the returned exception chain with a
+     * {@link WebSocketHandshakeException}.
+     */
+    private static String webSocketProduce(String topic, String token, boolean inQuery) throws Exception {
+        String uri = pulsar.getHttpServiceUrl().replaceFirst("^http", "ws") + "/ws/v2/producer/" + topic.replace("://", "/")
+                + (inQuery ? "?token=" + token : "");
+        CompletableFuture<String> answer = new CompletableFuture<>();
+        WebSocket.Listener listener = new WebSocket.Listener() {
+            private final StringBuilder text = new StringBuilder();
+
+            @Override
+            public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+                text.append(data);
+                if (last) {
+                    answer.complete(text.toString());
+                }
+                return WebSocket.Listener.super.onText(webSocket, data, last);
+            }
+
+            @Override
+            public void onError(WebSocket webSocket, Throwable error) {
+                answer.completeExceptionally(error);
+            }
+        };
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            WebSocket.Builder builder = http.newWebSocketBuilder();
+            if (!inQuery) {
+                builder.header("Authorization", "Bearer " + token);
+            }
+            WebSocket socket = builder.buildAsync(URI.create(uri), listener).get(30, TimeUnit.SECONDS);
+            socket.sendText("{\"payload\":\"aGVsbG8=\"}", true).get(30, TimeUnit.SECONDS);
+            try {
+                return answer.get(30, TimeUnit.SECONDS);
+            } finally {
+                socket.abort();
+            }
+        }
+    }
+
+    /**
+     * The WebSocket service authorizes a client on the request itself: the provider finds the token in the query
+     * string or in the {@code Authorization} header.
+     */
+    @Test
+    public void webSocketClientIsAuthorizedWithItsTokenInTheQueryOrInAHeader() throws Exception {
+        for (boolean inQuery : List.of(true, false)) {
+            String answer = webSocketProduce(WEBSOCKET_TOPIC, webSocketToken, inQuery);
+            assertTrue(answer, answer.contains("\"result\":\"ok\""));
+
+            ExecutionException refused = assertThrows(ExecutionException.class, () -> webSocketProduce(OTHER_TOPIC, webSocketToken, inQuery));
+            assertTrue(String.valueOf(refused.getCause()), refused.getCause() instanceof WebSocketHandshakeException);
+            ExecutionException revoked = assertThrows(ExecutionException.class, () -> webSocketProduce(WEBSOCKET_TOPIC, revokedToken, inQuery));
+            assertTrue(String.valueOf(revoked.getCause()), revoked.getCause() instanceof WebSocketHandshakeException);
+        }
+    }
+
+    /** The role 4.1.0 gives to the client that presents {@code token}. */
+    static String role(BiscuitTestSupport support, String token) throws Exception {
+        List<RevocationIdentifier> ids = Biscuit.from_b64url(token, support.root.public_key()).revocation_identifiers();
+        return "biscuit:" + ids.get(ids.size() - 1).toHex().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Pulsar refuses a proxied admin request unless the broker gives its token the role the proxy announces. A
+     * proxy still on 4.0.x announces {@code biscuit:<token>}: refused, unless the broker is told to accept it
+     * ({@link LegacyRoleIT}).
+     */
+    @Test
+    public void proxyAnnouncingTheLegacyRoleIsRefusedByDefault() throws Exception {
+        // a super-user request: Pulsar compares the two roles where it authorizes, and listing clusters is open to every client
+        String cluster = "/admin/v2/clusters/standalone";
+        assertTrue(servedBehindAProxy(pulsar, cluster, adminToken, null));
+        assertTrue(servedBehindAProxy(pulsar, cluster, adminToken, role(support, adminToken)));
+        assertFalse(servedBehindAProxy(pulsar, cluster, adminToken, "biscuit:" + adminToken));
     }
 
     @Test
@@ -219,13 +342,11 @@ public class PulsarBrokerIT {
     }
 
     /**
-     * Pulsar treats a role as a public name. The role of a biscuit client names its token (the revocation id of
-     * its last block) and is never the token: neither the topic stats nor the broker's log give a usable token.
+     * The role of a biscuit client is the revocation id of the last block of its token, in topic stats and in the log.
      */
     @Test
-    public void roleNamesTheTokenWithoutCarryingIt() throws Exception {
-        List<RevocationIdentifier> ids = Biscuit.from_b64url(tenantToken, support.root.public_key()).revocation_identifiers();
-        String tenantRole = "biscuit:" + ids.get(ids.size() - 1).toHex().toLowerCase(Locale.ROOT);
+    public void roleIsTheRevocationIdOfTheLastBlock() throws Exception {
+        String tenantRole = role(support, tenantToken);
 
         try (PulsarClient client = client(tenantToken); PulsarAdmin tenant = admin(tenantToken)) {
             try (Consumer<String> consumer = client.newConsumer(Schema.STRING).topic(TOPIC).subscriptionName("role").subscribe()) {

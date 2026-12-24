@@ -450,13 +450,51 @@ public class AuthorizationProviderBiscuitTest {
         assertFalse(provider.allowTopicOperationAsync(topic, admin, TopicOperation.PRODUCE, null).get());
         assertFalse(provider.allowTopicOperationAsync(topic, admin, TopicOperation.PRODUCE, new AuthenticationDataSource() {
         }).get());
-        // a role is never read as a token, whatever follows the prefix
+        // nor with a 4.0.x role
         assertFalse(provider.isSuperUser("biscuit:" + rootBiscuit.serialize_b64url(), null, support.conf()).get());
 
         // auth data carrying another valid token: the tenant's role does not get the admin's rights, nor the reverse
         assertFalse(provider.isSuperUser(tenant, authData(admin), support.conf()).get());
         assertFalse(provider.allowTopicOperationAsync(topic, admin, TopicOperation.PRODUCE, authData(tenant)).get());
         assertFalse(provider.allowTopicOperationAsync(topic, tenant, TopicOperation.PRODUCE, commandData("not-a-biscuit")).get());
+    }
+
+    @Test
+    public void testLegacyRoleIsAcceptedOnlyWhenConfiguredAndOnlyForItsOwnToken() throws Exception {
+        Biscuit rootBiscuit = support.adminBiscuit();
+        Biscuit tenantBiscuit = support.attenuate(rootBiscuit, namespaceScope());
+        support.authed(tenantBiscuit);
+        String rootToken = rootBiscuit.serialize_b64url();
+        String tenantToken = tenantBiscuit.serialize_b64url();
+        String legacyTenant = "biscuit:" + tenantToken;
+        TopicName topic = TopicName.get(NS + "/test");
+        TopicName elsewhere = TopicName.get(TENANT + "/elsewhere/test");
+
+        // by default the role a 4.0.x proxy computed is refused
+        assertFalse(provider.allowTopicOperationAsync(topic, legacyTenant, TopicOperation.PRODUCE, httpData(tenantToken)).get());
+
+        for (String setting : List.of(AuthenticationProviderBiscuit.CONF_BISCUIT_ACCEPT_LEGACY_ROLE, AuthenticationProviderBiscuit.CONF_BISCUIT_ANNOUNCE_LEGACY_ROLE)) {
+            ServiceConfiguration conf = support.conf();
+            conf.getProperties().setProperty(setting, "true");
+            // not about the run limit: one that a loaded machine does not reach
+            conf.getProperties().setProperty(AuthorizationProviderBiscuit.CONF_BISCUIT_RUNLIMITS_MAX_TIME, "5000");
+            AuthorizationProviderBiscuit rolling = new AuthorizationProviderBiscuit();
+            rolling.initialize(conf, mock(PulsarResources.class));
+
+            // accepted with the token it names in the data, and bound by that token's checks
+            assertTrue(rolling.allowTopicOperationAsync(topic, legacyTenant, TopicOperation.PRODUCE, httpData(tenantToken)).get());
+            assertFalse(rolling.allowTopicOperationAsync(elsewhere, legacyTenant, TopicOperation.PRODUCE, httpData(tenantToken)).get());
+            assertFalse(rolling.isSuperUser(legacyTenant, httpData(tenantToken), conf).get());
+            assertTrue(rolling.isSuperUser("biscuit:" + rootToken, httpData(rootToken), conf).get());
+            // never without the token, and never with another one
+            assertFalse(rolling.isSuperUser("biscuit:" + rootToken, null, conf).get());
+            assertFalse(rolling.isSuperUser("biscuit:" + rootToken, httpData(tenantToken), conf).get());
+            assertFalse(rolling.allowTopicOperationAsync(topic, legacyTenant, TopicOperation.PRODUCE, httpData(rootToken)).get());
+            // nor on a binary connection, where authentication never gives the legacy role
+            assertFalse(rolling.isSuperUser("biscuit:" + rootToken, commandData(rootToken), conf).get());
+            assertFalse(rolling.allowTopicOperationAsync(topic, legacyTenant, TopicOperation.PRODUCE, commandData(tenantToken)).get());
+            assertTrue(rolling.allowTopicOperationAsync(topic, support.authed(tenantBiscuit), TopicOperation.PRODUCE, commandData(tenantToken)).get());
+        }
     }
 
     /** Root → one namespace → consume on one topic of it. */

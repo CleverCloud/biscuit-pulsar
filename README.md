@@ -83,14 +83,20 @@ token. Permission reads still answer.
 ## Roles
 
 A client authenticated with a biscuit gets the role `biscuit:<revocation id>`: the revocation identifier of
-the last block of its token, in lowercase hexadecimal (128 characters). Pulsar writes roles in its logs and
-returns them in topic stats, so the role names the token and never carries it. `biscuit inspect <file>`
+the last block of its token, in lowercase hexadecimal (128 characters). `biscuit inspect <file>`
 ([biscuit-cli](https://github.com/biscuit-auth/biscuit-cli)) prints the revocation ids of a token: use the last
 one where Pulsar wants a role, as in `proxyRoles`.
 
 The token itself is read from the authentication data of each request. Behind a Pulsar proxy it must reach the
 broker: set `forwardAuthorizationCredentials=true` in `proxy.conf` and `authenticateOriginalAuthData=true` in
 `broker.conf`.
+
+On admin requests a proxy also announces the role of its client to the broker, and both must give a token the
+same role. While a cluster moves from 4.0.x, where the role was `biscuit:<token>`, `biscuitAcceptLegacyRole=true`
+in `broker.conf` and `biscuitAnnounceLegacyRole=true` in `proxy.conf` keep proxies and brokers of both versions
+working together. Both are off by default and meant to be removed afterwards: see [UPGRADING.md](UPGRADING.md).
+
+Block signatures are validated as RFC 8032 defines them.
 
 ## Revocation list
 

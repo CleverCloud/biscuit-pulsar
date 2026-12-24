@@ -18,12 +18,14 @@ import javax.naming.AuthenticationException;
 import javax.net.ssl.SSLSession;
 import javax.servlet.http.HttpServletRequest;
 import java.io.*;
+import java.math.BigInteger;
 import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
 import java.security.SignatureException;
 import java.util.*;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class AuthenticationProviderBiscuit implements AuthenticationProvider {
@@ -39,11 +41,24 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
 
     final static String CONF_BISCUIT_PUBLIC_ROOT_KEY = "biscuitPublicRootKey";
     final static String CONF_BISCUIT_SUPPORT_JWT = "biscuitSupportJWT";
+    final static String CONF_BISCUIT_ACCEPT_LEGACY_ROLE = "biscuitAcceptLegacyRole";
+    final static String CONF_BISCUIT_ANNOUNCE_LEGACY_ROLE = "biscuitAnnounceLegacyRole";
+
+    /** The header in which a Pulsar proxy tells the broker the role it gave to the client it forwards a request for. */
+    final static String ORIGINAL_PRINCIPAL_HEADER = "X-Original-Principal";
+
+    /** A role that names a token: the prefix and the 64 bytes of an Ed25519 signature in lowercase hexadecimal. */
+    private static final Pattern ROLE_NAMING_A_TOKEN = Pattern.compile(ROLE_PREFIX + "[0-9a-f]{128}");
+
+    /** Order L of the Ed25519 base point (RFC 8032, section 5.1). */
+    private static final BigInteger ED25519_ORDER = BigInteger.TWO.pow(252).add(new BigInteger("27742317777372353535851937790883648493"));
 
     static PublicKey rootKey;
 
     private AuthenticationProviderToken jwtAuthenticator;
     private Boolean isJWTSupported;
+    private boolean legacyRoleAccepted;
+    private boolean legacyRoleAnnounced;
 
     private Set<String> revokedIdentifiers;
 
@@ -62,6 +77,17 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
             log.info("JWT authentication initialized.");
         } else {
             log.info("JWT authentication support DISABLED.");
+        }
+
+        legacyRoleAccepted = booleanProperty(serviceConfiguration, CONF_BISCUIT_ACCEPT_LEGACY_ROLE);
+        legacyRoleAnnounced = booleanProperty(serviceConfiguration, CONF_BISCUIT_ANNOUNCE_LEGACY_ROLE);
+        if (legacyRoleAccepted) {
+            log.warn("{}=true: an HTTP request that a proxy announces as biscuit:<token> keeps that role."
+                    + " Remove it once no proxy runs 4.0.x or earlier, or sets {}.", CONF_BISCUIT_ACCEPT_LEGACY_ROLE, CONF_BISCUIT_ANNOUNCE_LEGACY_ROLE);
+        }
+        if (legacyRoleAnnounced) {
+            log.warn("{}=true: clients that authenticate over HTTP get the role biscuit:<token>."
+                    + " Remove it once every broker runs 4.1.0 or later.", CONF_BISCUIT_ANNOUNCE_LEGACY_ROLE);
         }
 
         loadRevocationList();
@@ -140,16 +166,50 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
     public String authenticate(AuthenticationDataSource authData) throws AuthenticationException {
         String bearer = getBearerValue(authData);
 
+        String role;
         if (isJWTSupported) {
             try {
-                return parseBiscuit(bearer);
+                role = parseBiscuit(bearer);
             } catch (AuthenticationException e) {
                 log.trace("Biscuit decode failed, backing up to JWT");
                 return jwtAuthenticator.authenticate(authData);
             }
         } else {
-            return parseBiscuit(bearer);
+            role = parseBiscuit(bearer);
         }
+        return isNamedAsBefore(bearer, role, authData) ? legacyRole(bearer) : role;
+    }
+
+    /**
+     * Whether the client that authenticated with the biscuit {@code token} gets the role 4.0.x gave it
+     * ({@link #legacyRole}) and not {@code role}, the one that names the token ({@link #role}). Never by default,
+     * and never on a binary connection: only over HTTP, under one of the two settings that let a cluster move from
+     * 4.0.x one node at a time.
+     *
+     * <p>A Pulsar proxy forwards an admin request with the token of its client, and tells the broker in
+     * {@code X-Original-Principal} which role it gave that client. Pulsar refuses the request unless the broker
+     * gives the token that same role, so a proxy and a broker on different versions refuse each other.</p>
+     * <ul>
+     * <li>{@code biscuitAcceptLegacyRole=true}, on a broker: a request that a proxy announces under the legacy
+     * role keeps it. The header is followed only when it is the legacy role of the very token that authenticated
+     * the request: it chooses a name for that token, never another token.</li>
+     * <li>{@code biscuitAnnounceLegacyRole=true}, on a proxy: a client that authenticates over HTTP gets the
+     * legacy role, which a 4.0.x broker computes too and a 4.1.0 broker accepts with the setting above.</li>
+     * </ul>
+     * <p>Under either setting, what a proxy announces wins when it is one of the two roles of this token: a broker
+     * given the proxy's setting by mistake still serves the proxies of both versions.</p>
+     * <p>This reads the authentication data and no servlet type, so that it holds on Pulsar 4 ({@code javax.servlet})
+     * and on Pulsar 5 ({@code jakarta.servlet}) alike.</p>
+     */
+    private boolean isNamedAsBefore(String token, String role, AuthenticationDataSource authData) {
+        if (!(legacyRoleAccepted || legacyRoleAnnounced) || authData.hasDataFromCommand() || !authData.hasDataFromHttp()) {
+            return false;
+        }
+        String announced = authData.getHttpHeader(ORIGINAL_PRINCIPAL_HEADER);
+        if (legacyRole(token).equals(announced)) {
+            return true;
+        }
+        return legacyRoleAnnounced && !role.equals(announced);
     }
 
     @Override
@@ -195,19 +255,69 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
      * The role of a client authenticated with {@code biscuit}: {@code biscuit:} followed by the revocation
      * identifier of the token's last block, in lowercase hexadecimal.
      *
-     * <p>Pulsar treats a role as a public name: it writes it in its logs, returns it in topic stats and compares it
-     * with {@code proxyRoles} and {@code superUserRoles}. A revocation identifier names one token and its
-     * attenuations without giving the means to use it, so the role never carries the token itself. The
-     * authorization provider reads the token from the authentication data of the request instead.</p>
+     * <p>The authorization provider reads the token from the authentication data of the request, and checks that it
+     * is the one the role names.</p>
      */
     static String role(Biscuit biscuit) {
         List<RevocationIdentifier> identifiers = biscuit.revocation_identifiers();
         return ROLE_PREFIX + HexFormat.of().formatHex(identifiers.get(identifiers.size() - 1).getBytes());
     }
 
+    /**
+     * The role versions up to 4.0.x gave to the client that presented {@code token}. Nodes of those versions still
+     * compute it during a rolling upgrade, see {@link #isNamedAsBefore}.
+     */
+    static String legacyRole(String token) {
+        return ROLE_PREFIX + token;
+    }
+
+    /**
+     * {@code role} as the plugin writes it in a log: a role in the {@code biscuit:<revocation id>} form as it is,
+     * any other biscuit role in a short form.
+     */
+    static String loggable(String role) {
+        if (role == null || ROLE_NAMING_A_TOKEN.matcher(role).matches()) {
+            return role;
+        }
+        return role.startsWith(ROLE_PREFIX) ? ROLE_PREFIX + "<not a revocation id, " + (role.length() - ROLE_PREFIX.length()) + " characters>" : role;
+    }
+
+    /** Whether a node with this configuration can be handed a legacy role: see {@link #isNamedAsBefore}. */
+    static boolean meetsLegacyRole(ServiceConfiguration conf) {
+        return booleanProperty(conf, CONF_BISCUIT_ACCEPT_LEGACY_ROLE) || booleanProperty(conf, CONF_BISCUIT_ANNOUNCE_LEGACY_ROLE);
+    }
+
+    private static boolean booleanProperty(ServiceConfiguration conf, String key) {
+        Object value = conf.getProperty(key);
+        return value != null && Boolean.parseBoolean(value.toString().trim());
+    }
+
+    /**
+     * Whether {@code signature} is a canonical Ed25519 signature, as RFC 8032 section 5.1.7 defines it: 64 bytes,
+     * with S (the last 32, little-endian) lower than L.
+     */
+    static boolean isCanonicalSignature(byte[] signature) {
+        if (signature.length != 64) {
+            return false;
+        }
+        byte[] s = new byte[32];
+        for (int i = 0; i < s.length; i++) {
+            s[i] = signature[63 - i];
+        }
+        return new BigInteger(1, s).compareTo(ED25519_ORDER) < 0;
+    }
+
+    /** Whether the signature of every block of {@code biscuit} is canonical. */
+    static boolean hasCanonicalSignatures(Biscuit biscuit) {
+        return biscuit.revocation_identifiers().stream().map(RevocationIdentifier::getBytes).allMatch(AuthenticationProviderBiscuit::isCanonicalSignature);
+    }
+
     private String parseBiscuit(final String biscuitB64Url) throws AuthenticationException {
         try {
             Biscuit biscuit = Biscuit.from_b64url(biscuitB64Url, AuthenticationProviderBiscuit.rootKey);
+            if (!hasCanonicalSignatures(biscuit)) {
+                throw new AuthenticationException("Biscuit has a non-canonical signature.");
+            }
             Set<String> biscuitRevocationIdentifiers = biscuit.revocation_identifiers().stream().map(RevocationIdentifier::serialize_b64url).collect(Collectors.toSet());
             if (!Sets.intersection(revokedIdentifiers, biscuitRevocationIdentifiers).isEmpty()) {
                 throw new AuthenticationException("Biscuit has been revoked.");

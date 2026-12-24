@@ -50,6 +50,7 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
     public ServiceConfiguration conf;
     public PulsarResources pulsarResources;
     private PulsarAuthorizationProvider defaultProvider;
+    private boolean legacyRoleAccepted;
     private RunLimits runLimits = new RunLimits(DEFAULT_RUNLIMITS_MAX_FACTS, DEFAULT_RUNLIMITS_MAX_ITERATIONS, Duration.ofMillis(DEFAULT_RUNLIMITS_MAX_TIME_MILLIS));
 
     public AuthorizationProviderBiscuit() {
@@ -70,6 +71,7 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
         this.conf = conf;
         this.pulsarResources = pulsarResources;
         defaultProvider = new PulsarAuthorizationProvider(conf, pulsarResources);
+        legacyRoleAccepted = AuthenticationProviderBiscuit.meetsLegacyRole(conf);
         runLimits = new RunLimits(
                 (int) longProperty(conf, CONF_BISCUIT_RUNLIMITS_MAX_FACTS, DEFAULT_RUNLIMITS_MAX_FACTS),
                 (int) longProperty(conf, CONF_BISCUIT_RUNLIMITS_MAX_ITERATIONS, DEFAULT_RUNLIMITS_MAX_ITERATIONS),
@@ -94,6 +96,8 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
      * The biscuit the request was authenticated with. The role only names the token (see
      * {@link AuthenticationProviderBiscuit#role}), so the token is read from the authentication data and must be
      * the one the role names: behind a proxy, the data can be the proxy's while the role is its client's.
+     * Its signatures must be canonical ({@link AuthenticationProviderBiscuit#hasCanonicalSignatures}), as at
+     * authentication.
      * Empty when the data carries no such token.
      */
     private Optional<Biscuit> biscuitOf(String role, AuthenticationDataSource authenticationData) {
@@ -101,11 +105,17 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
             return Optional.empty();
         }
         try {
-            Biscuit biscuit = Biscuit.from_b64url(AuthenticationProviderBiscuit.getBearerValue(authenticationData), AuthenticationProviderBiscuit.rootKey);
-            return role.equals(AuthenticationProviderBiscuit.role(biscuit)) ? Optional.of(biscuit) : Optional.empty();
+            String token = AuthenticationProviderBiscuit.getBearerValue(authenticationData);
+            Biscuit biscuit = Biscuit.from_b64url(token, AuthenticationProviderBiscuit.rootKey);
+            // during a rolling upgrade the role can be the 4.0.x one, as authentication gives it: over HTTP only,
+            // and only the one of the token in the data.
+            boolean named = role.equals(AuthenticationProviderBiscuit.role(biscuit))
+                    || (legacyRoleAccepted && authenticationData.hasDataFromHttp() && !authenticationData.hasDataFromCommand()
+                    && role.equals(AuthenticationProviderBiscuit.legacyRole(token)));
+            return named && AuthenticationProviderBiscuit.hasCanonicalSignatures(biscuit) ? Optional.of(biscuit) : Optional.empty();
         } catch (AuthenticationException | IllegalArgumentException | NoSuchAlgorithmException | SignatureException
                  | InvalidKeyException | Error ex) {
-            log.debug("No usable biscuit in the authentication data of role [{}]", role, ex);
+            log.debug("No usable biscuit in the authentication data of role [{}]", AuthenticationProviderBiscuit.loggable(role), ex);
             return Optional.empty();
         }
     }
@@ -135,7 +145,7 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
                                 log.debug(authorizer.print_world());
                                 authorizer.authorize(runLimits);
                             } catch (Error ex) {
-                                log.debug("BiscuitAuthorization [{}] unauthorized role -> [{}]", action, role, ex);
+                                log.debug("BiscuitAuthorization [{}] unauthorized role -> [{}]", action, AuthenticationProviderBiscuit.loggable(role), ex);
                                 if (withSuperUserFallback) {
                                     log.debug("Will fallback with isSuperUser check");
                                     return isSuperUser(role, authenticationData, this.conf);
@@ -148,7 +158,7 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
                             return CompletableFuture.completedFuture(true);
                         })
                 .orElseGet(() -> {
-                    log.warn("BiscuitAuthorization [{}] refused: the authentication data does not carry the biscuit of role [{}]", action, role);
+                    log.warn("BiscuitAuthorization [{}] refused: the authentication data does not carry the biscuit of role [{}]", action, AuthenticationProviderBiscuit.loggable(role));
                     return CompletableFuture.completedFuture(false);
                 });
     }

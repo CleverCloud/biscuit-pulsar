@@ -85,7 +85,13 @@ final class BiscuitTestSupport {
         return Biscuit.make(rng, root, authority.build(symbols));
     }
 
-    /** {@code biscuit} with one more block carrying the given checks. */
+    /**
+     * {@code biscuit} with one more block carrying the given checks.
+     *
+     * <p>Blocks are built against the one symbol table of this support. A second token attenuated from the same
+     * parent with names the first one introduced does not carry those names, and its checks never hold: to get
+     * another token of the same scope, attenuate the first one again.</p>
+     */
     Biscuit attenuate(Biscuit biscuit, String... checks) throws Exception {
         Block block = biscuit.create_block();
         for (String check : checks) {
