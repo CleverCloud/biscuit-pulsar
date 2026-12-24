@@ -1,5 +1,115 @@
 # Upgrading
 
+## From 4.0.x to 4.1.0
+
+4.1.0 changes the role of a client authenticated with a biscuit. Until 4.0.x the role was `biscuit:<token>`. From
+4.1.0 it is `biscuit:<revocation id>`: the revocation identifier of the token's last block, in lowercase
+hexadecimal. The authorization provider reads the token from the authentication data of the connection or of the
+HTTP request, and refuses a request whose authentication data does not carry the token the role names.
+
+Block signatures are validated as RFC 8032 defines them. Tokens produced by Biscuit libraries are unaffected.
+
+### Before you upgrade
+
+1. **`proxyRoles`**. If `broker.conf` lists the proxy as `proxyRoles=biscuit:<token of the proxy>`, it must
+   list the new role of that token. `biscuit inspect <file>` ([biscuit-cli](https://github.com/biscuit-auth/biscuit-cli))
+   prints one revocation id per block: take the one of the last block.
+
+   ```
+   proxyRoles=biscuit:<revocation id of the last block of the proxy's token>
+   ```
+
+   During a rolling upgrade, list both forms, separated by a comma, and remove the old one once every node
+   runs 4.1.0. Do the same wherever a role is compared with a fixed value: the `adminRoles` of a tenant,
+   `superUserRoles`, a tool of yours that reads roles. An entry written as `biscuit:<token>` no longer matches
+   its client.
+
+2. **Behind a Pulsar proxy, the client's token must reach the broker**: `forwardAuthorizationCredentials=true`
+   in `proxy.conf` and `authenticateOriginalAuthData=true` in `broker.conf`. From 4.1.0 a broker
+   needs the client's token to authorize it: without these settings it refuses
+   the client and logs `the authentication data does not carry the biscuit of role [biscuit:…]`.
+
+   If a cluster does not have them yet, set them while it still runs 4.0.x, on every proxy first and then on
+   every broker, before the first jar changes. They cannot follow the jar node by node: a broker that
+   authenticates the original data refuses the clients of a proxy that does not forward it, and a 4.0.x broker
+   that does not authenticate it cannot read the role a 4.1.0 proxy gives its clients.
+
+3. **A proxy and a broker on different versions refuse the admin requests between them**, unless told
+   otherwise. A proxy forwards an admin (HTTP) request with its client's token, and announces the role it gave
+   that client in the `X-Original-Principal` header. The broker refuses the request unless it gives the same
+   token the same role, and 4.0.x and 4.1.0 do not. Two settings, both off by default, bridge a rolling
+   upgrade. Neither changes the binary protocol, where each node computes roles for itself.
+
+   | Setting | File | What it does | Remove it when |
+   |---|---|---|---|
+   | `biscuitAcceptLegacyRole=true` | `broker.conf` | A request announced as `biscuit:<token>` keeps that role, if it is the role of the token the request carries. A broker cannot tell a proxy from a client that sends the header itself: such a client only names itself. | No proxy runs 4.0.x or sets `biscuitAnnounceLegacyRole`. |
+   | `biscuitAnnounceLegacyRole=true` | `proxy.conf` | Clients that authenticate over HTTP are announced as `biscuit:<token>`, which a 4.0.x broker expects and a 4.1.0 broker accepts with the setting above. | Every broker runs 4.1.0. |
+
+   `biscuitAcceptLegacyRole` applies to the requests a proxy announces that way, and `biscuitAnnounceLegacyRole` to
+   every client that authenticates over HTTP on that node, which includes its WebSocket clients. Binary
+   connections, and the topic stats that name them, are not concerned. Earlier versions ignore both settings, so
+   they can be written before the jar changes.
+
+   Under either setting a node keeps the role a proxy announces, when it is one of the two roles of the token
+   the request carries: a broker given `biscuitAnnounceLegacyRole` by mistake still serves the proxies of
+   both versions.
+
+### Rolling upgrade
+
+Upgraded this way, a cluster keeps answering its clients and its admin requests at every step.
+
+1. **Configuration before the jar, or in the same restart; never after.** The two settings of item 2 above
+   are already on every node. On every broker: both forms in
+   `proxyRoles`, and `biscuitAcceptLegacyRole=true`. On every proxy: `biscuitAnnounceLegacyRole=true`. A
+   broker that starts on 4.1.0 without the new `proxyRoles` entry refuses every client of the proxies, and a
+   node that starts on 4.1.0 without its setting refuses the admin requests it shares with 4.0.x nodes.
+2. **Replace the jar and restart the nodes one at a time, in any order.** A proxy and a broker that share a
+   host can restart together.
+3. **Once every broker runs 4.1.0**, remove `biscuitAnnounceLegacyRole` and restart the proxies.
+4. **Once no proxy announces the legacy role**, remove `biscuitAcceptLegacyRole` and the `biscuit:<token>`
+   entry of `proxyRoles`, and restart the brokers. This can wait for the next planned restart.
+
+Steps 3 and 4 are two passes, even where a proxy and a broker restart together: a broker that no longer
+accepts the legacy role refuses the admin requests of every proxy that still announces it.
+
+Where every broker is upgraded before any proxy, `biscuitAnnounceLegacyRole` is not needed: leave it out of
+step 1 and skip step 3.
+
+### Upgrade a node
+
+Replace `biscuit-pulsar-4.0.x.jar` with `biscuit-pulsar-4.1.0.jar` in `pulsar/lib`; the other jars are
+unchanged. Restart the node, then check that its log names the clients of the binary protocol as `biscuit:`
+followed by 128 hexadecimal characters. A node started with one of the two settings above says so in a `WARN` line at startup.
+
+### What changes for users
+
+Nothing for the clients: they send the same tokens and get the same rights. One exception: the statistics
+endpoints of the WebSocket service (`proxy-stats`) no longer authorize a token passed as `?token=`; send it in
+the `Authorization` header. Producing, consuming and reading over WebSocket with `?token=` work as before.
+
+Once the two rolling-upgrade settings are removed, logs and topic stats show `biscuit:<revocation id>`. That id is the one to add to
+`/etc/biscuit/revocation_list.hex.conf` to revoke the token it names and every token attenuated from it.
+
+### After the upgrade
+
+Upgrade every broker and proxy, and any other process that authenticates clients with the plugin, such as a
+standalone WebSocket proxy or function worker. Then remove the rolling-upgrade settings, in the
+order of steps 3 and 4 above. Once that is done, renew the tokens issued before the upgrade and revoke the old
+ones.
+
+### Roll back
+
+Put the 4.0.x jar back, and the previous `proxyRoles` if you removed it.
+
+During a rolling upgrade, a node can go back to 4.0.x at any time up to step 3. Later, undo the steps in
+reverse order before the jar goes back:
+
+- after step 4, first put `biscuitAcceptLegacyRole=true` and the `biscuit:<token>` entry of `proxyRoles` back
+  on every broker, and restart them: without it they refuse the admin requests of a proxy that is back on
+  4.0.x, or that announces the legacy role again;
+- after step 3, set `biscuitAnnounceLegacyRole=true` on the proxies again, and restart them, before a broker
+  goes back: a 4.0.x broker refuses the admin requests of a proxy that announces the new role.
+
 ## From 4.0.3 to 4.0.4
 
 4.0.4 has the same code as 4.0.3. Its pom no longer declares `mockito-core` (and through it `byte-buddy`) as

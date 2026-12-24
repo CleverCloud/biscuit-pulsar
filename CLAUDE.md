@@ -25,10 +25,15 @@ mvn verify -Dit.test=PulsarBrokerIT#rootTokenIsSuperUser  # one integration test
 Integration tests are the `*IT.java` classes, run by failsafe after packaging: `PulsarBrokerIT` starts a
 Pulsar standalone container (Testcontainers) with the built jar and the README's lib jars copied into
 `/pulsar/lib`, both providers enabled through `PULSAR_PREFIX_*` env overrides, and a revocation list at
-`/etc/biscuit/revocation_list.hex.conf`. CI runs it as a matrix (production image, latest 4.0 patch,
+`/etc/biscuit/revocation_list.hex.conf`. `LegacyRoleIT` starts a second broker with
+`biscuitAcceptLegacyRole=true` and sends it admin requests the way a proxy forwards them; it is what shows the
+rolling-upgrade settings working on each Pulsar line. CI runs them as a matrix (4.0.4, latest 4.0 patch,
 latest 4.x release, latest 5.x release); there is no canary job until a 6.0 milestone exists.
 
-Tests are JUnit 4 (`org.junit.Test`), with AssertJ and Mockito available. There is no linter; the
+Tests are JUnit 4 (`org.junit.Test`), with AssertJ and Mockito available. `LegacyRoleSettingsTest` holds the
+edges of the two rolling-upgrade settings (JWT clients, near-miss headers, data without a token, log
+format); each of its tests was written to fail when one guard is removed from a provider, so keep them when the
+settings change. There is no linter; the
 compiler runs with `-Xlint:all` so watch for new warnings. The compiler is also configured with
 `-verbose`, which prints every loaded class; pipe Maven output through `tail` or `grep` (e.g.
 `grep -E "Tests run|FAIL|ERROR|warning:"`) rather than reading it all.
@@ -45,9 +50,26 @@ Two server-side providers plugged into the broker/proxy via `broker.conf`, plus 
 - `initialize()` reads `biscuitPublicRootKey` (hex Ed25519 key) into a **static** `rootKey` field.
   `AuthorizationProviderBiscuit` reads that same static field, so the authentication provider must be
   initialized before authorization is used (tests do this explicitly, see `authedBiscuit()` helpers).
-- `authenticate()` verifies the signature against the root key, checks revocation ids, and returns the
-  role string `"biscuit:<b64url token>"`. That `biscuit:` prefix is the contract between the two
-  providers: authorization re-parses the token from the role.
+- `authenticate()` verifies the token (root key, block signatures as RFC 8032 defines them, revocation list) and
+  returns the role string `"biscuit:<revocation id of the last block, lowercase hex>"` (`role(Biscuit)`). That
+  `biscuit:` prefix is the contract between the two providers: authorization reads the token from the
+  `AuthenticationDataSource` it is given and checks that the role names it.
+- `authenticate()` can return the 4.0.x role, `biscuit:<token>` (`legacyRole`), for rolling upgrades
+  (`isNamedAsBefore`). On admin requests a Pulsar proxy forwards its client's token and announces the role it
+  gave that client in `X-Original-Principal`; Pulsar core refuses the request unless the broker computes the
+  same role (`AuthorizationService.isValidOriginalPrincipal`), so a proxy and a broker on different versions
+  refuse each other. Two opt-in settings bridge it, for HTTP authentication data only:
+  `biscuitAcceptLegacyRole` (broker) keeps the legacy role a proxy announces when it is the legacy role of the
+  very token the request carries, and `biscuitAnnounceLegacyRole` (proxy) gives every client that authenticates
+  over HTTP the legacy role; under either, a role a proxy announces wins when it is one of the two roles of
+  that token. With either set, authorization also accepts the legacy role, over HTTP only and still only for
+  the token found in the authentication data. Log lines of the plugin print roles through `loggable`. Binary
+  roles never change: with `authenticateOriginalAuthData=true` the broker recomputes them. Procedure in
+  `UPGRADING.md`.
+- Keep that logic on `AuthenticationDataSource`, not on a servlet hook: Pulsar 5 declares
+  `authenticateHttpRequest` and `newHttpAuthState` on `jakarta.servlet` types, so an override written against
+  `javax.servlet` compiles and loads but is never called there. That is already the case of the
+  `newHttpAuthState` override (the `?token=` query parameter), which only works on Pulsar 4.
 - If `biscuitSupportJWT=true`, a biscuit parse failure falls back to Pulsar's
   `AuthenticationProviderToken` (JWT), so both token types can coexist.
 - Revocation list is loaded once at startup from `/etc/biscuit/revocation_list.hex.conf` (one hex id
@@ -62,7 +84,11 @@ Every `allow*Async` call funnels through the private `authorize(...)` method, wh
 
 1. If the role does not start with `biscuit:`, delegates to Pulsar's `PulsarAuthorizationProvider`
    (`defaultProvider`) so non-biscuit roles keep working.
-2. Otherwise builds a biscuit `Authorizer` from the token and adds, in order: `set_time()`, the
+2. Otherwise reads the token from the authentication data (`biscuitOf`: command data or the
+   `Authorization` header) and answers `false` when there is none or when it is not the token the role
+   names (a proxy that does not forward its client's credentials), or when a block signature is not
+   canonical. Then builds a biscuit `Authorizer`
+   from the token and adds, in order: `set_time()`, the
    mandatory `check if right("admin")`, the request-specific facts, rules and checks, then `allow()`,
    and runs `authorize(runLimits)`.
 3. On datalog failure, optionally falls back to `isSuperUser` (itself a biscuit authorization with no

@@ -2,6 +2,7 @@ package com.clevercloud.biscuitpulsar;
 
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
+import org.apache.pulsar.broker.authentication.AuthenticationDataSubscription;
 import org.biscuitsec.biscuit.crypto.KeyPair;
 import org.biscuitsec.biscuit.datalog.SymbolTable;
 import org.biscuitsec.biscuit.token.Biscuit;
@@ -10,7 +11,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.security.SecureRandom;
+import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static com.clevercloud.biscuitpulsar.formatter.BiscuitFormatter.adminFact;
 import static org.biscuitsec.biscuit.crypto.TokenSignature.hex;
@@ -30,6 +33,9 @@ final class BiscuitTestSupport {
     static final String NS = TENANT + "/" + NAMESPACE;
     /** {@code tenantTest/namespaceTest/topicTest} */
     static final String TOPIC_PATH = NS + "/" + TOPIC;
+
+    /** The token behind each role {@link #authed} returned, as the broker keeps it in the connection's auth data. */
+    private static final Map<String, String> TOKENS = new ConcurrentHashMap<>();
 
     final SecureRandom rng = new SecureRandom();
     final KeyPair root;
@@ -79,7 +85,13 @@ final class BiscuitTestSupport {
         return Biscuit.make(rng, root, authority.build(symbols));
     }
 
-    /** {@code biscuit} with one more block carrying the given checks. */
+    /**
+     * {@code biscuit} with one more block carrying the given checks.
+     *
+     * <p>Blocks are built against the one symbol table of this support. A second token attenuated from the same
+     * parent with names the first one introduced does not carry those names, and its checks never hold: to get
+     * another token of the same scope, attenuate the first one again.</p>
+     */
     Biscuit attenuate(Biscuit biscuit, String... checks) throws Exception {
         Block block = biscuit.create_block();
         for (String check : checks) {
@@ -90,12 +102,21 @@ final class BiscuitTestSupport {
 
     /**
      * Runs {@code biscuit} through the authentication provider and returns the role it yields
-     * ({@code biscuit:<token>}). As a side effect this sets the static root key the authorization
-     * provider reads, so call it before authorizing.
+     * ({@code biscuit:<revocation id>}). As a side effect this sets the static root key the authorization
+     * provider reads, so call it before authorizing. The token is kept for {@link #authData(String)}.
      */
     String authed(Biscuit biscuit) throws Exception {
         log.debug(biscuit.print());
-        return authenticationProvider().authenticate(commandData(biscuit.serialize_b64url()));
+        String token = biscuit.serialize_b64url();
+        String role = authenticationProvider().authenticate(commandData(token));
+        TOKENS.put(role, token);
+        return role;
+    }
+
+    /** The auth data the broker hands to the authorization provider with {@code role}; null for a role {@link #authed} did not return. */
+    static AuthenticationDataSource authData(String role) {
+        String token = TOKENS.get(role);
+        return token == null ? null : commandData(token);
     }
 
     /** Auth data as the binary protocol carries it. */
@@ -113,18 +134,23 @@ final class BiscuitTestSupport {
         };
     }
 
-    /** Auth data of a consumer bound to {@code subscription}. */
-    static AuthenticationDataSource subscription(String subscription) {
+    /** Auth data as an HTTP request carries it. */
+    static AuthenticationDataSource httpData(String token) {
         return new AuthenticationDataSource() {
             @Override
-            public boolean hasSubscription() {
+            public boolean hasDataFromHttp() {
                 return true;
             }
 
             @Override
-            public String getSubscription() {
-                return subscription;
+            public String getHttpHeader(String name) {
+                return AuthenticationProviderBiscuit.HTTP_HEADER_NAME.equals(name) ? AuthenticationProviderBiscuit.HTTP_HEADER_VALUE_PREFIX + token : null;
             }
         };
+    }
+
+    /** Auth data of {@code role}'s consumer bound to {@code subscription}, wrapped as the broker does. */
+    static AuthenticationDataSource subscription(String role, String subscription) {
+        return new AuthenticationDataSubscription(authData(role), subscription);
     }
 }

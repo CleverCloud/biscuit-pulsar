@@ -50,7 +50,7 @@ public class AuthorizationProviderBiscuitTest {
     }
 
     private boolean topicOp(String role, String topic, TopicOperation operation) throws Exception {
-        return topicOp(role, topic, operation, null);
+        return topicOp(role, topic, operation, authData(role));
     }
 
     private boolean topicOp(String role, String topic, TopicOperation operation, AuthenticationDataSource authData) throws Exception {
@@ -58,15 +58,15 @@ public class AuthorizationProviderBiscuitTest {
     }
 
     private boolean namespaceOp(String role, String namespace, NamespaceOperation operation) throws Exception {
-        return provider.allowNamespaceOperationAsync(NamespaceName.get(namespace), role, operation, null).get();
+        return provider.allowNamespaceOperationAsync(NamespaceName.get(namespace), role, operation, authData(role)).get();
     }
 
     private boolean namespacePolicy(String role, String namespace, PolicyName policy, PolicyOperation operation) throws Exception {
-        return provider.allowNamespacePolicyOperationAsync(NamespaceName.get(namespace), policy, operation, role, null).get();
+        return provider.allowNamespacePolicyOperationAsync(NamespaceName.get(namespace), policy, operation, role, authData(role)).get();
     }
 
     private boolean topicPolicy(String role, String topic, PolicyName policy, PolicyOperation operation) throws Exception {
-        return provider.allowTopicPolicyOperationAsync(TopicName.get(topic), role, policy, operation, null).get();
+        return provider.allowTopicPolicyOperationAsync(TopicName.get(topic), role, policy, operation, authData(role)).get();
     }
 
     @Test
@@ -204,12 +204,7 @@ public class AuthorizationProviderBiscuitTest {
         assertFalse(namespacePolicy(role, NS, PolicyName.REPLICATION, PolicyOperation.WRITE));
         assertTrue(namespacePolicy(role, NS, PolicyName.REPLICATION, PolicyOperation.READ));
 
-        AuthenticationDataSource noSubscription = new AuthenticationDataSource() {
-            @Override
-            public String getSubscription() {
-                return null;
-            }
-        };
+        AuthenticationDataSource noSubscription = subscription(role, null);
         assertTrue(topicOp(role, NS + "/test", TopicOperation.LOOKUP));
         assertFalse(topicOp(role, TENANT + "/random-ns/test", TopicOperation.LOOKUP));
         assertFalse(topicOp(role, "random-tenant/random-ns/test", TopicOperation.CONSUME, noSubscription));
@@ -220,7 +215,7 @@ public class AuthorizationProviderBiscuitTest {
         assertTrue(topicPolicy(role, NS + "/test", PolicyName.ALL, PolicyOperation.READ));
         assertFalse(topicPolicy(role, NS + "/test", PolicyName.ALL, PolicyOperation.WRITE));
 
-        assertFalse(provider.isSuperUser(role, null, support.conf()).get());
+        assertFalse(provider.isSuperUser(role, authData(role), support.conf()).get());
     }
 
     @Test
@@ -229,13 +224,13 @@ public class AuthorizationProviderBiscuitTest {
         String admin = support.authed(rootBiscuit);
         String tenant = support.authed(support.attenuate(rootBiscuit, namespaceScope()));
 
-        assertTrue(provider.allowClusterOperationAsync("cluster", ClusterOperation.GET_CLUSTER, admin, null).get());
-        assertTrue(provider.allowClusterPolicyOperationAsync("cluster", admin, PolicyName.NAMESPACE_ISOLATION, PolicyOperation.WRITE, null).get());
-        assertTrue(provider.allowBrokerOperationAsync("cluster", "broker-1", BrokerOperation.LIST_OWNED_NAMESPACES, admin, null).get());
+        assertTrue(provider.allowClusterOperationAsync("cluster", ClusterOperation.GET_CLUSTER, admin, authData(admin)).get());
+        assertTrue(provider.allowClusterPolicyOperationAsync("cluster", admin, PolicyName.NAMESPACE_ISOLATION, PolicyOperation.WRITE, authData(admin)).get());
+        assertTrue(provider.allowBrokerOperationAsync("cluster", "broker-1", BrokerOperation.LIST_OWNED_NAMESPACES, admin, authData(admin)).get());
 
-        assertFalse(provider.allowClusterOperationAsync("cluster", ClusterOperation.GET_CLUSTER, tenant, null).get());
-        assertFalse(provider.allowClusterPolicyOperationAsync("cluster", tenant, PolicyName.NAMESPACE_ISOLATION, PolicyOperation.READ, null).get());
-        assertFalse(provider.allowBrokerOperationAsync("cluster", "broker-1", BrokerOperation.LIST_OWNED_NAMESPACES, tenant, null).get());
+        assertFalse(provider.allowClusterOperationAsync("cluster", ClusterOperation.GET_CLUSTER, tenant, authData(tenant)).get());
+        assertFalse(provider.allowClusterPolicyOperationAsync("cluster", tenant, PolicyName.NAMESPACE_ISOLATION, PolicyOperation.READ, authData(tenant)).get());
+        assertFalse(provider.allowBrokerOperationAsync("cluster", "broker-1", BrokerOperation.LIST_OWNED_NAMESPACES, tenant, authData(tenant)).get());
     }
 
     @Test
@@ -349,7 +344,7 @@ public class AuthorizationProviderBiscuitTest {
     public void testSuperUser() throws Exception {
         String admin = support.authed(support.adminBiscuit());
 
-        assertTrue(provider.isSuperUser(admin, null, support.conf()).get());
+        assertTrue(provider.isSuperUser(admin, authData(admin), support.conf()).get());
         assertTrue(namespacePolicy(admin, "randomTenant/randomNamespace", PolicyName.REPLICATION, PolicyOperation.WRITE));
     }
 
@@ -430,6 +425,78 @@ public class AuthorizationProviderBiscuitTest {
         assertFalse(topicOp(role, NS + "/test", TopicOperation.CONSUME));
     }
 
+    @Test
+    public void testTokenIsReadFromAuthDataNotFromRole() throws Exception {
+        Biscuit biscuit = support.attenuate(support.adminBiscuit(), namespaceScope());
+        String token = biscuit.serialize_b64url();
+        String role = support.authed(biscuit);
+        TopicName topic = TopicName.get(NS + "/test");
+
+        // binary protocol, HTTP, and the wrapper the broker adds for a subscription
+        assertTrue(provider.allowTopicOperationAsync(topic, role, TopicOperation.PRODUCE, commandData(token)).get());
+        assertTrue(provider.allowTopicOperationAsync(topic, role, TopicOperation.PRODUCE, httpData(token)).get());
+        assertTrue(provider.allowTopicOperationAsync(topic, role, TopicOperation.CONSUME, subscription(role, "sub")).get());
+    }
+
+    @Test
+    public void testRoleWithoutItsTokenIsRefused() throws Exception {
+        Biscuit rootBiscuit = support.adminBiscuit();
+        String admin = support.authed(rootBiscuit);
+        String tenant = support.authed(support.attenuate(rootBiscuit, namespaceScope()));
+        TopicName topic = TopicName.get(NS + "/test");
+
+        // no auth data, or auth data without a token: a proxy that does not forward its client's credentials
+        assertFalse(provider.isSuperUser(admin, null, support.conf()).get());
+        assertFalse(provider.allowTopicOperationAsync(topic, admin, TopicOperation.PRODUCE, null).get());
+        assertFalse(provider.allowTopicOperationAsync(topic, admin, TopicOperation.PRODUCE, new AuthenticationDataSource() {
+        }).get());
+        // nor with a 4.0.x role
+        assertFalse(provider.isSuperUser("biscuit:" + rootBiscuit.serialize_b64url(), null, support.conf()).get());
+
+        // auth data carrying another valid token: the tenant's role does not get the admin's rights, nor the reverse
+        assertFalse(provider.isSuperUser(tenant, authData(admin), support.conf()).get());
+        assertFalse(provider.allowTopicOperationAsync(topic, admin, TopicOperation.PRODUCE, authData(tenant)).get());
+        assertFalse(provider.allowTopicOperationAsync(topic, tenant, TopicOperation.PRODUCE, commandData("not-a-biscuit")).get());
+    }
+
+    @Test
+    public void testLegacyRoleIsAcceptedOnlyWhenConfiguredAndOnlyForItsOwnToken() throws Exception {
+        Biscuit rootBiscuit = support.adminBiscuit();
+        Biscuit tenantBiscuit = support.attenuate(rootBiscuit, namespaceScope());
+        support.authed(tenantBiscuit);
+        String rootToken = rootBiscuit.serialize_b64url();
+        String tenantToken = tenantBiscuit.serialize_b64url();
+        String legacyTenant = "biscuit:" + tenantToken;
+        TopicName topic = TopicName.get(NS + "/test");
+        TopicName elsewhere = TopicName.get(TENANT + "/elsewhere/test");
+
+        // by default the role a 4.0.x proxy computed is refused
+        assertFalse(provider.allowTopicOperationAsync(topic, legacyTenant, TopicOperation.PRODUCE, httpData(tenantToken)).get());
+
+        for (String setting : List.of(AuthenticationProviderBiscuit.CONF_BISCUIT_ACCEPT_LEGACY_ROLE, AuthenticationProviderBiscuit.CONF_BISCUIT_ANNOUNCE_LEGACY_ROLE)) {
+            ServiceConfiguration conf = support.conf();
+            conf.getProperties().setProperty(setting, "true");
+            // not about the run limit: one that a loaded machine does not reach
+            conf.getProperties().setProperty(AuthorizationProviderBiscuit.CONF_BISCUIT_RUNLIMITS_MAX_TIME, "5000");
+            AuthorizationProviderBiscuit rolling = new AuthorizationProviderBiscuit();
+            rolling.initialize(conf, mock(PulsarResources.class));
+
+            // accepted with the token it names in the data, and bound by that token's checks
+            assertTrue(rolling.allowTopicOperationAsync(topic, legacyTenant, TopicOperation.PRODUCE, httpData(tenantToken)).get());
+            assertFalse(rolling.allowTopicOperationAsync(elsewhere, legacyTenant, TopicOperation.PRODUCE, httpData(tenantToken)).get());
+            assertFalse(rolling.isSuperUser(legacyTenant, httpData(tenantToken), conf).get());
+            assertTrue(rolling.isSuperUser("biscuit:" + rootToken, httpData(rootToken), conf).get());
+            // never without the token, and never with another one
+            assertFalse(rolling.isSuperUser("biscuit:" + rootToken, null, conf).get());
+            assertFalse(rolling.isSuperUser("biscuit:" + rootToken, httpData(tenantToken), conf).get());
+            assertFalse(rolling.allowTopicOperationAsync(topic, legacyTenant, TopicOperation.PRODUCE, httpData(rootToken)).get());
+            // nor on a binary connection, where authentication never gives the legacy role
+            assertFalse(rolling.isSuperUser("biscuit:" + rootToken, commandData(rootToken), conf).get());
+            assertFalse(rolling.allowTopicOperationAsync(topic, legacyTenant, TopicOperation.PRODUCE, commandData(tenantToken)).get());
+            assertTrue(rolling.allowTopicOperationAsync(topic, support.authed(tenantBiscuit), TopicOperation.PRODUCE, commandData(tenantToken)).get());
+        }
+    }
+
     /** Root → one namespace → consume on one topic of it. */
     private String consumeOnTopicOnly() throws Exception {
         Biscuit namespaceOnly = support.attenuate(support.adminBiscuit(), namespaceScope());
@@ -462,15 +529,15 @@ public class AuthorizationProviderBiscuitTest {
         String subscription = "subNameTest";
         String role = support.authed(support.adminBiscuit(topicOperationCheck(TopicName.get(TOPIC_PATH), TopicOperation.CONSUME, subscription)));
 
-        assertFalse(topicOp(role, TOPIC_PATH, TopicOperation.PRODUCE, subscription(subscription)));
-        assertTrue(topicOp(role, TOPIC_PATH, TopicOperation.CONSUME, subscription(subscription)));
+        assertFalse(topicOp(role, TOPIC_PATH, TopicOperation.PRODUCE, subscription(role, subscription)));
+        assertTrue(topicOp(role, TOPIC_PATH, TopicOperation.CONSUME, subscription(role, subscription)));
     }
 
     @Test
     public void testConsumeOnTopicWithUnauthorizedSubscription() throws Exception {
         String role = support.authed(support.adminBiscuit(topicOperationCheck(TopicName.get(TOPIC_PATH), TopicOperation.CONSUME, "subNameTest")));
 
-        assertFalse(topicOp(role, TOPIC_PATH, TopicOperation.PRODUCE, subscription("wrongSubscriptionName")));
-        assertFalse(topicOp(role, TOPIC_PATH, TopicOperation.CONSUME, subscription("wrongSubscriptionName")));
+        assertFalse(topicOp(role, TOPIC_PATH, TopicOperation.PRODUCE, subscription(role, "wrongSubscriptionName")));
+        assertFalse(topicOp(role, TOPIC_PATH, TopicOperation.CONSUME, subscription(role, "wrongSubscriptionName")));
     }
 }
