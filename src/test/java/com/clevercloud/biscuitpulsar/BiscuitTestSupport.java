@@ -34,6 +34,11 @@ final class BiscuitTestSupport {
     /** {@code tenantTest/namespaceTest/topicTest} */
     static final String TOPIC_PATH = NS + "/" + TOPIC;
 
+    /** Private key of the root the tokens checked in the tests are signed by. */
+    static final String ROOT_KEY = "D283C7E436D89C544CC2B20C1028A7ADDC18FCED6386A6130465C17B996CD893";
+    /** {@code right("admin")}, signed by {@link #ROOT_KEY}; its revocation id is listed in src/test/resources/revocation_list.hex.conf. */
+    static final String REVOKED_TOKEN = "EnYKDBgDIggKBggEEgIYDRIkCAASIBIC5i4sjzVzUyroatK6hvN8fTRhsjXMw92O-NiROTw9GkCkM_ONsoseifWjIfjgoGdfjP_0aJJIlh9DocoJsTNLoGjbDHkl0rsC2x7iwSYyDA-sa6PHygDUZiiiBXNIyKEJIiIKIFdiZFCflTHBU33dreAhAMAVl-tUQD7K8t80GDYhYnSL";
+
     /** The token behind each role {@link #authed} returned, as the broker keeps it in the connection's auth data. */
     private static final Map<String, String> TOKENS = new ConcurrentHashMap<>();
 

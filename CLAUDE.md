@@ -27,7 +27,8 @@ Pulsar standalone container (Testcontainers) with the built jar and the README's
 `/pulsar/lib`, both providers enabled through `PULSAR_PREFIX_*` env overrides, and a revocation list at
 `/etc/biscuit/revocation_list.hex.conf`. `LegacyRoleIT` starts a second broker with
 `biscuitAcceptLegacyRole=true` and sends it admin requests the way a proxy forwards them; it is what shows the
-rolling-upgrade settings working on each Pulsar line. CI runs them as a matrix (4.0.4, latest 4.0 patch,
+rolling-upgrade settings working on each Pulsar line. `ProxyIT` puts two real Pulsar proxies in front of a broker,
+one identified by its token and one by a TLS client certificate. CI runs them as a matrix (4.0.4, latest 4.0 patch,
 latest 4.x release, latest 5.x release); there is no canary job until a 6.0 milestone exists.
 
 Tests are JUnit 4 (`org.junit.Test`), with AssertJ and Mockito available. `LegacyRoleSettingsTest` holds the
@@ -47,13 +48,14 @@ Two server-side providers plugged into the broker/proxy via `broker.conf`, plus 
 
 - Auth method name is `"token"`, so it is wire-compatible with Pulsar's built-in
   `AuthenticationToken` client. Clients pass the base64url biscuit as the token.
-- `initialize()` reads `biscuitPublicRootKey` (hex Ed25519 key) into a **static** `rootKey` field.
-  `AuthorizationProviderBiscuit` reads that same static field, so the authentication provider must be
-  initialized before authorization is used (tests do this explicitly, see `authedBiscuit()` helpers).
-- `authenticate()` verifies the token (root key, block signatures as RFC 8032 defines them, revocation list) and
-  returns the role string `"biscuit:<revocation id of the last block, lowercase hex>"` (`role(Biscuit)`). That
-  `biscuit:` prefix is the contract between the two providers: authorization reads the token from the
-  `AuthenticationDataSource` it is given and checks that the role names it.
+- `initialize()` reads `biscuitPublicRootKey` (hex Ed25519 key) into a **static** `rootKey` field and the
+  revocation list into the static `revokedIdentifiers`. `AuthorizationProviderBiscuit` uses these fields, so
+  the authentication provider must be initialized before authorization is used (tests do this explicitly,
+  see `authedBiscuit()` helpers).
+- `authenticate()` verifies the token (root key, block signatures as RFC 8032 defines them, revocation list) with
+  `validBiscuit`, which authorization calls too: a new check on tokens goes there. It returns the role
+  string `"biscuit:<revocation id of the last block, lowercase hex>"` (`role(Biscuit)`). That `biscuit:` prefix is the
+  contract between the two providers: authorization reads the token from the `AuthenticationDataSource` it is given and checks that the role names it.
 - `authenticate()` can return the 4.0.x role, `biscuit:<token>` (`legacyRole`), for rolling upgrades
   (`isNamedAsBefore`). On admin requests a Pulsar proxy forwards its client's token and announces the role it
   gave that client in `X-Original-Principal`; Pulsar core refuses the request unless the broker computes the
@@ -86,8 +88,10 @@ Every `allow*Async` call funnels through the private `authorize(...)` method, wh
    (`defaultProvider`) so non-biscuit roles keep working.
 2. Otherwise reads the token from the authentication data (`biscuitOf`: command data or the
    `Authorization` header) and answers `false` when there is none or when it is not the token the role
-   names (a proxy that does not forward its client's credentials), or when a block signature is not
-   canonical. Then builds a biscuit `Authorizer`
+   names (a proxy that does not forward its client's credentials), or when `validBiscuit` refuses it.
+   `requestData` first takes the data out of the layers the broker puts around it: `AuthenticationDataSubscription`,
+   and `AuthenticationDataForwarded`, which exists since Pulsar 4.0.14 and 4.2.5 and is called by reflection because
+   the jar also runs on versions without it. Then builds a biscuit `Authorizer`
    from the token and adds, in order: `set_time()`, the
    mandatory `check if right("admin")`, the request-specific facts, rules and checks, then `allow()`,
    and runs `authorize(runLimits)`.

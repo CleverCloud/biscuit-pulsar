@@ -147,7 +147,7 @@ public class PulsarBrokerIT {
     }
 
     /** The plugin jar plus the dependencies Pulsar 4 does not ship (see the README's install script). */
-    private static List<Path> brokerLibJars() throws Exception {
+    static List<Path> brokerLibJars() throws Exception {
         Path jar = Path.of(System.getProperty("biscuitPulsar.jar"));
         try (Stream<Path> libs = Files.list(Path.of(System.getProperty("biscuitPulsar.lib")))) {
             return Stream.concat(Stream.of(jar), libs.filter(p -> p.toString().endsWith(".jar"))).collect(Collectors.toList());

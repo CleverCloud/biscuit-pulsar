@@ -6,6 +6,7 @@ import org.biscuitsec.biscuit.token.Authorizer;
 import org.biscuitsec.biscuit.token.Biscuit;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
+import org.apache.pulsar.broker.authentication.AuthenticationDataSubscription;
 import org.apache.pulsar.broker.authorization.AuthorizationProvider;
 import org.apache.pulsar.broker.authorization.PulsarAuthorizationProvider;
 import org.apache.pulsar.broker.resources.PulsarResources;
@@ -19,6 +20,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.naming.AuthenticationException;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
 import java.security.SignatureException;
@@ -46,6 +48,12 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
     static final int DEFAULT_RUNLIMITS_MAX_FACTS = 1000;
     static final int DEFAULT_RUNLIMITS_MAX_ITERATIONS = 100;
     static final long DEFAULT_RUNLIMITS_MAX_TIME_MILLIS = 20;
+
+    /**
+     * {@code AuthenticationDataForwarded.getProxiedRequestData()}, or null on the Pulsar versions that do not have
+     * it (before 4.0.14 and 4.2.5): the plugin also runs there, so it does not reference the class.
+     */
+    private static final Method PROXIED_REQUEST_DATA = proxiedRequestDataMethod();
 
     public ServiceConfiguration conf;
     public PulsarResources pulsarResources;
@@ -92,27 +100,56 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
         return Long.parseLong(value.toString().trim());
     }
 
+    private static Method proxiedRequestDataMethod() {
+        try {
+            return Class.forName("org.apache.pulsar.broker.authentication.AuthenticationDataForwarded").getMethod("getProxiedRequestData");
+        } catch (ReflectiveOperationException | LinkageError e) {
+            return null;
+        }
+    }
+
+    /**
+     * The authentication data of the request itself, out of the layers the broker puts around it: the subscription,
+     * and the marker of a request authorized for the original principal a proxy announces. Null when there is none.
+     */
+    private static AuthenticationDataSource requestData(AuthenticationDataSource authenticationData) throws AuthenticationException {
+        AuthenticationDataSource data = authenticationData;
+        while (true) {
+            if (data instanceof AuthenticationDataSubscription subscription) {
+                data = subscription.getAuthData();
+            } else if (PROXIED_REQUEST_DATA != null && PROXIED_REQUEST_DATA.getDeclaringClass().isInstance(data)) {
+                try {
+                    data = (AuthenticationDataSource) PROXIED_REQUEST_DATA.invoke(data);
+                } catch (ReflectiveOperationException | RuntimeException e) {
+                    throw new AuthenticationException("Could not read the proxied request data: " + e);
+                }
+            } else {
+                return data;
+            }
+        }
+    }
+
     /**
      * The biscuit the request was authenticated with. The role only names the token (see
      * {@link AuthenticationProviderBiscuit#role}), so the token is read from the authentication data and must be
      * the one the role names: behind a proxy, the data can be the proxy's while the role is its client's.
-     * Its signatures must be canonical ({@link AuthenticationProviderBiscuit#hasCanonicalSignatures}), as at
-     * authentication.
+     * It goes through the same validation as at authentication ({@link AuthenticationProviderBiscuit#validBiscuit}).
      * Empty when the data carries no such token.
      */
     private Optional<Biscuit> biscuitOf(String role, AuthenticationDataSource authenticationData) {
-        if (authenticationData == null) {
-            return Optional.empty();
-        }
         try {
-            String token = AuthenticationProviderBiscuit.getBearerValue(authenticationData);
-            Biscuit biscuit = Biscuit.from_b64url(token, AuthenticationProviderBiscuit.rootKey);
+            AuthenticationDataSource requestData = requestData(authenticationData);
+            if (requestData == null) {
+                return Optional.empty();
+            }
+            String token = AuthenticationProviderBiscuit.getBearerValue(requestData);
+            Biscuit biscuit = AuthenticationProviderBiscuit.validBiscuit(token);
             // during a rolling upgrade the role can be the 4.0.x one, as authentication gives it: over HTTP only,
             // and only the one of the token in the data.
             boolean named = role.equals(AuthenticationProviderBiscuit.role(biscuit))
-                    || (legacyRoleAccepted && authenticationData.hasDataFromHttp() && !authenticationData.hasDataFromCommand()
+                    || (legacyRoleAccepted && requestData.hasDataFromHttp() && !requestData.hasDataFromCommand()
                     && role.equals(AuthenticationProviderBiscuit.legacyRole(token)));
-            return named && AuthenticationProviderBiscuit.hasCanonicalSignatures(biscuit) ? Optional.of(biscuit) : Optional.empty();
+            return named ? Optional.of(biscuit) : Optional.empty();
         } catch (AuthenticationException | IllegalArgumentException | NoSuchAlgorithmException | SignatureException
                  | InvalidKeyException | Error ex) {
             log.debug("No usable biscuit in the authentication data of role [{}]", AuthenticationProviderBiscuit.loggable(role), ex);

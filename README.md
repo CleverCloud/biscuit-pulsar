@@ -101,6 +101,7 @@ Block signatures are validated as RFC 8032 defines them.
 ## Revocation list
 
 Revoked biscuit must have their revocation ids contained in `/etc/biscuit/revocation_list.hex.conf`, one revocation per line in hexadecimals. [Here is an example](https://raw.githubusercontent.com/CleverCloud/biscuit-pulsar/master/src/test/resources/revocation_list.hex.conf).
+The list is read at startup, and applied at authentication and at authorization.
 
 ## Usage
 

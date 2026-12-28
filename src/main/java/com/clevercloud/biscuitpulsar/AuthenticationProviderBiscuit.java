@@ -55,12 +55,13 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
 
     static PublicKey rootKey;
 
+    /** The revocation list, null until {@link #initialize} has read it. Set after {@link #rootKey}: read it first. */
+    static volatile Set<String> revokedIdentifiers;
+
     private AuthenticationProviderToken jwtAuthenticator;
     private Boolean isJWTSupported;
     private boolean legacyRoleAccepted;
     private boolean legacyRoleAnnounced;
-
-    private Set<String> revokedIdentifiers;
 
     public void close() throws IOException {
         // noop
@@ -90,13 +91,14 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
                     + " Remove it once every broker runs 4.1.0 or later.", CONF_BISCUIT_ANNOUNCE_LEGACY_ROLE);
         }
 
-        loadRevocationList();
+        Set<String> revocationList = loadRevocationList();
 
         log.info("Biscuit authentication configuration...");
         String key = (String) serviceConfiguration.getProperty(CONF_BISCUIT_PUBLIC_ROOT_KEY);
         log.debug("Got biscuit root public key: {}", key);
         try {
             rootKey = new PublicKey(Schema.PublicKey.Algorithm.Ed25519, hexStringToByteArray(key));
+            revokedIdentifiers = revocationList;
             log.info("Biscuit authentication initialized.");
         } catch (Exception ex) {
             log.error("Could not decode Biscuit root public key", ex);
@@ -109,10 +111,11 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
      * it will fallback to the maven resources folder and load the file used for test <code>revocation_list.hex.conf</code>
      *
      * Please note that the Scanner usage if for performance issues.
+     * @return the revocation ids of the list, immutable
      * @throws IOException
      */
-    private void loadRevocationList() throws IOException {
-        this.revokedIdentifiers = new HashSet<>();
+    private Set<String> loadRevocationList() throws IOException {
+        Set<String> identifiers = new HashSet<>();
 
         String defaultFilePath = "/etc/biscuit/revocation_list.hex.conf";
         File file = new File(defaultFilePath);
@@ -126,7 +129,7 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
                 inputStream = new FileInputStream(file);
                 sc = new Scanner(inputStream, StandardCharsets.UTF_8);
                 while (sc.hasNextLine()) {
-                    this.revokedIdentifiers.add(RevocationIdentifier.from_bytes(hexStringToByteArray(sc.nextLine())).serialize_b64url());
+                    identifiers.add(RevocationIdentifier.from_bytes(hexStringToByteArray(sc.nextLine())).serialize_b64url());
                 }
 
                 if (sc.ioException() != null) {
@@ -149,14 +152,15 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
             BufferedReader reader = new BufferedReader(streamReader);
             String line;
             while ((line = reader.readLine()) != null) {
-                this.revokedIdentifiers.add(RevocationIdentifier.from_bytes(hexStringToByteArray(line)).serialize_b64url());
+                identifiers.add(RevocationIdentifier.from_bytes(hexStringToByteArray(line)).serialize_b64url());
             }
             reader.close();
             streamReader.close();
             revocationListStream.close();
         }
 
-        log.info(String.format("Loaded revocation list with %s item(s).", this.revokedIdentifiers.size()));
+        log.info(String.format("Loaded revocation list with %s item(s).", identifiers.size()));
+        return Set.copyOf(identifiers);
     }
 
     public String getAuthMethodName() {
@@ -312,16 +316,30 @@ public class AuthenticationProviderBiscuit implements AuthenticationProvider {
         return biscuit.revocation_identifiers().stream().map(RevocationIdentifier::getBytes).allMatch(AuthenticationProviderBiscuit::isCanonicalSignature);
     }
 
+    /**
+     * The biscuit {@code token} encodes, once validated: signed by the root key, with canonical signatures only
+     * ({@link #hasCanonicalSignatures}), and with no block in the revocation list. Authentication and authorization
+     * both validate a token here.
+     */
+    static Biscuit validBiscuit(String token) throws AuthenticationException, NoSuchAlgorithmException, SignatureException, InvalidKeyException, Error {
+        Set<String> revoked = revokedIdentifiers;
+        if (revoked == null) {
+            throw new AuthenticationException("Biscuit revocation list is not loaded.");
+        }
+        Biscuit biscuit = Biscuit.from_b64url(token, rootKey);
+        if (!hasCanonicalSignatures(biscuit)) {
+            throw new AuthenticationException("Biscuit has a non-canonical signature.");
+        }
+        Set<String> biscuitRevocationIdentifiers = biscuit.revocation_identifiers().stream().map(RevocationIdentifier::serialize_b64url).collect(Collectors.toSet());
+        if (!Sets.intersection(revoked, biscuitRevocationIdentifiers).isEmpty()) {
+            throw new AuthenticationException("Biscuit has been revoked.");
+        }
+        return biscuit;
+    }
+
     private String parseBiscuit(final String biscuitB64Url) throws AuthenticationException {
         try {
-            Biscuit biscuit = Biscuit.from_b64url(biscuitB64Url, AuthenticationProviderBiscuit.rootKey);
-            if (!hasCanonicalSignatures(biscuit)) {
-                throw new AuthenticationException("Biscuit has a non-canonical signature.");
-            }
-            Set<String> biscuitRevocationIdentifiers = biscuit.revocation_identifiers().stream().map(RevocationIdentifier::serialize_b64url).collect(Collectors.toSet());
-            if (!Sets.intersection(revokedIdentifiers, biscuitRevocationIdentifiers).isEmpty()) {
-                throw new AuthenticationException("Biscuit has been revoked.");
-            }
+            Biscuit biscuit = validBiscuit(biscuitB64Url);
             log.trace("Deserialized biscuit");
             return role(biscuit);
         } catch (IllegalArgumentException | NoSuchAlgorithmException | SignatureException | InvalidKeyException |

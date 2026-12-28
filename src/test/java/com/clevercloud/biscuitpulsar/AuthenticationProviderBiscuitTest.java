@@ -38,9 +38,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
 public class AuthenticationProviderBiscuitTest {
-    private static final String ROOT_KEY = "D283C7E436D89C544CC2B20C1028A7ADDC18FCED6386A6130465C17B996CD893";
-
-    private final BiscuitTestSupport support = BiscuitTestSupport.withRoot(ROOT_KEY);
+    private final BiscuitTestSupport support = BiscuitTestSupport.withRoot(BiscuitTestSupport.ROOT_KEY);
 
     /** A token signed by {@code signer} with the single right fact these tests were written with, seeded rng. */
     private Biscuit rightBiscuit(KeyPair signer) throws Exception {
@@ -117,9 +115,7 @@ public class AuthenticationProviderBiscuitTest {
     public void testRevocation() throws Exception {
         AuthenticationProviderBiscuit provider = support.authenticationProvider();
 
-        // signed by the test root key; its revocation id is listed in
-        // src/test/resources/revocation_list.hex.conf
-        String revoked = "EnYKDBgDIggKBggEEgIYDRIkCAASIBIC5i4sjzVzUyroatK6hvN8fTRhsjXMw92O-NiROTw9GkCkM_ONsoseifWjIfjgoGdfjP_0aJJIlh9DocoJsTNLoGjbDHkl0rsC2x7iwSYyDA-sa6PHygDUZiiiBXNIyKEJIiIKIFdiZFCflTHBU33dreAhAMAVl-tUQD7K8t80GDYhYnSL";
+        String revoked = BiscuitTestSupport.REVOKED_TOKEN;
         Biscuit.from_b64url(revoked, support.root.public_key());
 
         AuthenticationException refused = assertThrows(AuthenticationException.class, () -> provider.authenticate(commandData(revoked)));
