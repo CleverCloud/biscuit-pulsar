@@ -4,9 +4,9 @@ import org.biscuitsec.biscuit.datalog.RunLimits;
 import org.biscuitsec.biscuit.error.Error;
 import org.biscuitsec.biscuit.token.Authorizer;
 import org.biscuitsec.biscuit.token.Biscuit;
-import io.vavr.control.Either;
 import org.apache.pulsar.broker.ServiceConfiguration;
 import org.apache.pulsar.broker.authentication.AuthenticationDataSource;
+import org.apache.pulsar.broker.authentication.AuthenticationDataSubscription;
 import org.apache.pulsar.broker.authorization.AuthorizationProvider;
 import org.apache.pulsar.broker.authorization.PulsarAuthorizationProvider;
 import org.apache.pulsar.broker.resources.PulsarResources;
@@ -18,7 +18,9 @@ import org.apache.pulsar.common.policies.data.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.naming.AuthenticationException;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
 import java.security.SignatureException;
@@ -26,6 +28,7 @@ import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -46,9 +49,16 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
     static final int DEFAULT_RUNLIMITS_MAX_ITERATIONS = 100;
     static final long DEFAULT_RUNLIMITS_MAX_TIME_MILLIS = 20;
 
+    /**
+     * {@code AuthenticationDataForwarded.getProxiedRequestData()}, or null on the Pulsar versions that do not have
+     * it (before 4.0.14 and 4.2.5): the plugin also runs there, so it does not reference the class.
+     */
+    private static final Method PROXIED_REQUEST_DATA = proxiedRequestDataMethod();
+
     public ServiceConfiguration conf;
     public PulsarResources pulsarResources;
     private PulsarAuthorizationProvider defaultProvider;
+    private boolean legacyRoleAccepted;
     private RunLimits runLimits = new RunLimits(DEFAULT_RUNLIMITS_MAX_FACTS, DEFAULT_RUNLIMITS_MAX_ITERATIONS, Duration.ofMillis(DEFAULT_RUNLIMITS_MAX_TIME_MILLIS));
 
     public AuthorizationProviderBiscuit() {
@@ -69,6 +79,7 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
         this.conf = conf;
         this.pulsarResources = pulsarResources;
         defaultProvider = new PulsarAuthorizationProvider(conf, pulsarResources);
+        legacyRoleAccepted = AuthenticationProviderBiscuit.meetsLegacyRole(conf);
         runLimits = new RunLimits(
                 (int) longProperty(conf, CONF_BISCUIT_RUNLIMITS_MAX_FACTS, DEFAULT_RUNLIMITS_MAX_FACTS),
                 (int) longProperty(conf, CONF_BISCUIT_RUNLIMITS_MAX_ITERATIONS, DEFAULT_RUNLIMITS_MAX_ITERATIONS),
@@ -89,21 +100,67 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
         return Long.parseLong(value.toString().trim());
     }
 
-    private Either<Exception, Authorizer> authorizerFromBiscuitB64Url(String role) {
+    private static Method proxiedRequestDataMethod() {
         try {
-            Biscuit sealedBiscuit = Biscuit.from_b64url(role.substring("biscuit:".length()), AuthenticationProviderBiscuit.rootKey);
-            Authorizer authorizer = sealedBiscuit.authorizer();
-            return Either.right(authorizer);
-        } catch (NoSuchAlgorithmException | SignatureException | InvalidKeyException | Error ex) {
-            log.error("Failed to deserialize Biscuit from sealed [{}] due to [{}].", role, ex);
-            return Either.left(ex);
+            return Class.forName("org.apache.pulsar.broker.authentication.AuthenticationDataForwarded").getMethod("getProxiedRequestData");
+        } catch (ReflectiveOperationException | LinkageError e) {
+            return null;
+        }
+    }
+
+    /**
+     * The authentication data of the request itself, out of the layers the broker puts around it: the subscription,
+     * and the marker of a request authorized for the original principal a proxy announces. Null when there is none.
+     */
+    private static AuthenticationDataSource requestData(AuthenticationDataSource authenticationData) throws AuthenticationException {
+        AuthenticationDataSource data = authenticationData;
+        while (true) {
+            if (data instanceof AuthenticationDataSubscription subscription) {
+                data = subscription.getAuthData();
+            } else if (PROXIED_REQUEST_DATA != null && PROXIED_REQUEST_DATA.getDeclaringClass().isInstance(data)) {
+                try {
+                    data = (AuthenticationDataSource) PROXIED_REQUEST_DATA.invoke(data);
+                } catch (ReflectiveOperationException | RuntimeException e) {
+                    throw new AuthenticationException("Could not read the proxied request data: " + e);
+                }
+            } else {
+                return data;
+            }
+        }
+    }
+
+    /**
+     * The biscuit the request was authenticated with. The role only names the token (see
+     * {@link AuthenticationProviderBiscuit#role}), so the token is read from the authentication data and must be
+     * the one the role names: behind a proxy, the data can be the proxy's while the role is its client's.
+     * It goes through the same validation as at authentication ({@link AuthenticationProviderBiscuit#validBiscuit}).
+     * Empty when the data carries no such token.
+     */
+    private Optional<Biscuit> biscuitOf(String role, AuthenticationDataSource authenticationData) {
+        try {
+            AuthenticationDataSource requestData = requestData(authenticationData);
+            if (requestData == null) {
+                return Optional.empty();
+            }
+            String token = AuthenticationProviderBiscuit.getBearerValue(requestData);
+            Biscuit biscuit = AuthenticationProviderBiscuit.validBiscuit(token);
+            // during a rolling upgrade the role can be the 4.0.x one, as authentication gives it: over HTTP only,
+            // and only the one of the token in the data.
+            boolean named = role.equals(AuthenticationProviderBiscuit.role(biscuit))
+                    || (legacyRoleAccepted && requestData.hasDataFromHttp() && !requestData.hasDataFromCommand()
+                    && role.equals(AuthenticationProviderBiscuit.legacyRole(token)));
+            return named ? Optional.of(biscuit) : Optional.empty();
+        } catch (AuthenticationException | IllegalArgumentException | NoSuchAlgorithmException | SignatureException
+                 | InvalidKeyException | Error ex) {
+            log.debug("No usable biscuit in the authentication data of role [{}]", AuthenticationProviderBiscuit.loggable(role), ex);
+            return Optional.empty();
         }
     }
 
     private CompletableFuture<Boolean> authorize(Callable<CompletableFuture<Boolean>> notBiscuitFallback, Boolean withSuperUserFallback,
                                                  String action, String role, AuthenticationDataSource authenticationData,
                                                  Set<String> facts, Set<String> rules, Set<String> checks) {
-        if (!role.startsWith("biscuit:")) {
+        if (!role.startsWith(AuthenticationProviderBiscuit.ROLE_PREFIX)) {
             try {
                 return notBiscuitFallback.call();
             } catch (Exception ex) {
@@ -112,10 +169,10 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
             }
         }
 
-        return authorizerFromBiscuitB64Url(role)
-                .fold(CompletableFuture::failedFuture,
-                        authorizer -> {
+        return biscuitOf(role, authenticationData)
+                .map(biscuit -> {
                             try {
+                                Authorizer authorizer = biscuit.authorizer();
                                 authorizer.set_time();
                                 authorizer.add_check(adminCheck);
                                 for (String fact : facts) authorizer.add_fact(fact);
@@ -125,7 +182,7 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
                                 log.debug(authorizer.print_world());
                                 authorizer.authorize(runLimits);
                             } catch (Error ex) {
-                                log.debug("BiscuitAuthorization [{}] unauthorized role -> [{}]", action, role, ex);
+                                log.debug("BiscuitAuthorization [{}] unauthorized role -> [{}]", action, AuthenticationProviderBiscuit.loggable(role), ex);
                                 if (withSuperUserFallback) {
                                     log.debug("Will fallback with isSuperUser check");
                                     return isSuperUser(role, authenticationData, this.conf);
@@ -136,7 +193,11 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
                             }
                             log.debug("BiscuitAuthorization [{}] authorized.", action);
                             return CompletableFuture.completedFuture(true);
-                        });
+                        })
+                .orElseGet(() -> {
+                    log.warn("BiscuitAuthorization [{}] refused: the authentication data does not carry the biscuit of role [{}]", action, AuthenticationProviderBiscuit.loggable(role));
+                    return CompletableFuture.completedFuture(false);
+                });
     }
 
     @Override
@@ -156,7 +217,7 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
 
     @Override
     public CompletableFuture<Boolean> allowFunctionOpsAsync(NamespaceName namespaceName, String role, AuthenticationDataSource authenticationData) {
-        if (!role.startsWith("biscuit:")) {
+        if (!role.startsWith(AuthenticationProviderBiscuit.ROLE_PREFIX)) {
             return defaultProvider.allowFunctionOpsAsync(namespaceName, role, authenticationData);
         }
         return isSuperUser(role, authenticationData, this.conf);
