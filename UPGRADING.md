@@ -42,7 +42,7 @@ Block signatures are validated as RFC 8032 defines them. Tokens produced by Bisc
 
    | Setting | File | What it does | Remove it when |
    |---|---|---|---|
-   | `biscuitAcceptLegacyRole=true` | `broker.conf` | A request announced as `biscuit:<token>` keeps that role, if it is the role of the token the request carries. A broker cannot tell a proxy from a client that sends the header itself: such a client only names itself. | No proxy runs 4.0.x or sets `biscuitAnnounceLegacyRole`. |
+   | `biscuitAcceptLegacyRole=true` | `broker.conf` | A request announced as `biscuit:<token>` keeps that role, if it is the role of the token the request carries. A broker cannot tell a proxy from a client that sends the header itself: such a client only names itself, but its token is then in the role again, and so in the broker's logs, as before 4.1.0. | No proxy runs 4.0.x or sets `biscuitAnnounceLegacyRole`. |
    | `biscuitAnnounceLegacyRole=true` | `proxy.conf` | Clients that authenticate over HTTP are announced as `biscuit:<token>`, which a 4.0.x broker expects and a 4.1.0 broker accepts with the setting above. | Every broker runs 4.1.0. |
 
    `biscuitAcceptLegacyRole` applies to the requests a proxy announces that way, and `biscuitAnnounceLegacyRole` to
@@ -67,7 +67,8 @@ Upgraded this way, a cluster keeps answering its clients and its admin requests 
    host can restart together.
 3. **Once every broker runs 4.1.0**, remove `biscuitAnnounceLegacyRole` and restart the proxies.
 4. **Once no proxy announces the legacy role**, remove `biscuitAcceptLegacyRole` and the `biscuit:<token>`
-   entry of `proxyRoles`, and restart the brokers. This can wait for the next planned restart.
+   entry of `proxyRoles`, and restart the brokers. Do it as soon as step 3 is done: until then any client can
+   ask a broker for the role `biscuit:<token>` over HTTP, which puts its token back in the logs.
 
 Steps 3 and 4 are two passes, even where a proxy and a broker restart together: a broker that no longer
 accepts the legacy role refuses the admin requests of every proxy that still announces it.
