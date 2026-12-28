@@ -27,8 +27,9 @@ Pulsar standalone container (Testcontainers) with the built jar and the README's
 `/pulsar/lib`, both providers enabled through `PULSAR_PREFIX_*` env overrides, and a revocation list at
 `/etc/biscuit/revocation_list.hex.conf`. `LegacyRoleIT` starts a second broker with
 `biscuitAcceptLegacyRole=true` and sends it admin requests the way a proxy forwards them; it is what shows the
-rolling-upgrade settings working on each Pulsar line. `ProxyIT` puts two real Pulsar proxies in front of a broker,
-one identified by its token and one by a TLS client certificate. CI runs them as a matrix (4.0.4, latest 4.0 patch,
+rolling-upgrade settings working on each Pulsar line. `ProxyIT` puts three real Pulsar proxies in front of a broker:
+one identified by its token, one by a TLS client certificate, and one that runs the released 4.0.4 jar
+(`copy-legacy-jar` in `pom.xml`), the binary side of a rolling upgrade. CI runs them as a matrix (4.0.4, latest 4.0 patch,
 latest 4.x release, latest 5.x release); there is no canary job until a 6.0 milestone exists.
 
 Tests are JUnit 4 (`org.junit.Test`), with AssertJ and Mockito available. `LegacyRoleSettingsTest` holds the

@@ -36,6 +36,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Set;
@@ -46,6 +47,7 @@ import static com.clevercloud.biscuitpulsar.PulsarBrokerIT.role;
 import static com.clevercloud.biscuitpulsar.formatter.BiscuitFormatter.namespaceFact;
 import static com.clevercloud.biscuitpulsar.formatter.BiscuitFormatter.topicVariableFact;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -59,7 +61,10 @@ import static org.junit.Assert.assertTrue;
  * that certificate, as the role of the proxy; the client is the one {@code X-Original-Principal} names, and its token
  * is in the {@code Authorization} header.</li>
  * </ul>
- * One broker serves both. {@code AuthenticationProviderTls} comes first in its providers: Pulsar tries them in order
+ * {@link #legacyProxy} is identified like {@link #tokenProxy}, but runs the last 4.0.x release of the plugin, as a
+ * proxy not yet upgraded does during a rolling upgrade. It announces its binary clients as {@code biscuit:<token>}; the
+ * broker authenticates the forwarded token again ({@code authenticateOriginalAuthData}) and names them with its own role.
+ * One broker serves all three. {@code AuthenticationProviderTls} comes first in its providers: Pulsar tries them in order
  * on a request that does not name its authentication method, which is the case of those of {@link AuthenticationBiscuit}.
  */
 public class ProxyIT {
@@ -84,6 +89,7 @@ public class ProxyIT {
     private static PulsarContainer broker;
     private static GenericContainer<?> tokenProxy;
     private static GenericContainer<?> certificateProxy;
+    private static GenericContainer<?> legacyProxy;
     private static String adminToken;
     private static String tenantToken;
 
@@ -115,13 +121,13 @@ public class ProxyIT {
         broker.withNetwork(network).withNetworkAliases(BROKER_HOST);
         withTlsFiles(broker, brokerKey, trusted);
 
-        tokenProxy = proxy("token-proxy")
+        tokenProxy = proxy("token-proxy", PulsarBrokerIT.brokerLibJars())
                 .withEnv(brokerConf("brokerServiceURL"), "pulsar://" + BROKER_HOST + ":6650")
                 .withEnv(brokerConf("brokerWebServiceURL"), "http://" + BROKER_HOST + ":8080")
                 .withEnv(brokerConf("brokerClientAuthenticationPlugin"), "org.apache.pulsar.client.impl.auth.AuthenticationToken")
                 .withEnv(brokerConf("brokerClientAuthenticationParameters"), "token:" + proxyToken);
 
-        certificateProxy = proxy("certificate-proxy")
+        certificateProxy = proxy("certificate-proxy", PulsarBrokerIT.brokerLibJars())
                 .withEnv(brokerConf("tlsEnabledWithBroker"), "true")
                 // not used with TLS, see proxy.conf
                 .withEnv(brokerConf("proxyZeroCopyModeEnabled"), "false")
@@ -132,7 +138,13 @@ public class ProxyIT {
                 .withEnv(brokerConf("brokerClientAuthenticationParameters"), "tlsCertFile:" + TLS_DIRECTORY + "cert.pem,tlsKeyFile:" + TLS_DIRECTORY + "key.pem");
         withTlsFiles(certificateProxy, proxyKey, trusted);
 
-        Startables.deepStart(broker, tokenProxy, certificateProxy).join();
+        legacyProxy = proxy("legacy-proxy", legacyLibJars())
+                .withEnv(brokerConf("brokerServiceURL"), "pulsar://" + BROKER_HOST + ":6650")
+                .withEnv(brokerConf("brokerWebServiceURL"), "http://" + BROKER_HOST + ":8080")
+                .withEnv(brokerConf("brokerClientAuthenticationPlugin"), "org.apache.pulsar.client.impl.auth.AuthenticationToken")
+                .withEnv(brokerConf("brokerClientAuthenticationParameters"), "token:" + proxyToken);
+
+        Startables.deepStart(broker, tokenProxy, certificateProxy, legacyProxy).join();
 
         try (PulsarAdmin admin = PulsarAdmin.builder().serviceHttpUrl(broker.getHttpServiceUrl()).authentication(new AuthenticationBiscuit(adminToken)).build()) {
             admin.tenants().createTenant(TENANT, TenantInfo.builder().allowedClusters(Set.of("standalone")).build());
@@ -144,7 +156,7 @@ public class ProxyIT {
 
     @AfterClass
     public static void stopBrokerAndProxies() {
-        for (GenericContainer<?> container : new GenericContainer<?>[]{certificateProxy, tokenProxy, broker}) {
+        for (GenericContainer<?> container : new GenericContainer<?>[]{legacyProxy, certificateProxy, tokenProxy, broker}) {
             if (container != null) {
                 container.stop();
             }
@@ -152,12 +164,21 @@ public class ProxyIT {
         network.close();
     }
 
+    /** The jars of the last 4.0.x release: its plugin jar, and the same libraries as the plugin under test. */
+    private static List<Path> legacyLibJars() throws Exception {
+        Path jar = Path.of(System.getProperty("biscuitPulsar.jar"));
+        List<Path> jars = new ArrayList<>(PulsarBrokerIT.brokerLibJars());
+        jars.remove(jar);
+        jars.add(Path.of(System.getProperty("biscuitPulsar.legacyJar")));
+        return jars;
+    }
+
     /**
-     * A proxy of the image under test, not started yet, that authenticates its clients with biscuits and forwards
-     * their credentials. It has no authorization provider: with one, Pulsar requires a metadata store reachable by the
+     * A proxy of the image under test, not started yet, with the plugin {@code jars}, that authenticates its clients
+     * with biscuits and forwards their credentials. It has no authorization provider: with one, Pulsar requires a metadata store reachable by the
      * proxy, which a standalone broker does not offer. The broker authorizes.
      */
-    private static GenericContainer<?> proxy(String name) throws Exception {
+    private static GenericContainer<?> proxy(String name, List<Path> jars) {
         GenericContainer<?> proxy = new GenericContainer<>(DockerImageName.parse(broker.getDockerImageName()))
                 .withNetwork(network)
                 .withExposedPorts(PulsarContainer.BROKER_PORT, PulsarContainer.BROKER_HTTP_PORT)
@@ -174,7 +195,7 @@ public class ProxyIT {
                 .waitingFor(Wait.forHttp("/metrics").forPort(PulsarContainer.BROKER_HTTP_PORT)
                         .withHeader("Authorization", "Bearer " + adminToken)
                         .withStartupTimeout(Duration.ofMinutes(3)));
-        for (Path jar : PulsarBrokerIT.brokerLibJars()) {
+        for (Path jar : jars) {
             proxy.withCopyFileToContainer(MountableFile.forHostPath(jar), "/pulsar/lib/" + jar.getFileName());
         }
         return proxy;
@@ -283,6 +304,33 @@ public class ProxyIT {
     @Test
     public void behindCertificateProxyAdminTokenIsSuperUser() throws Exception {
         assertSuperUser(certificateProxy);
+    }
+
+    // The proxy runs 4.0.x: a rolling upgrade, broker first
+
+    @Test
+    public void behindLegacyProxyTenantProducesAndConsumesInItsNamespaceOnly() throws Exception {
+        assertProducesAndConsumesInItsNamespaceOnly(legacyProxy, topic("messages-legacy-proxy"));
+    }
+
+    /**
+     * The legacy proxy announces {@code biscuit:<token>}; the broker authenticates the forwarded token again and names
+     * the client with the role it computes, which is what its log of the producer shows ({@code role: …} up to 4.x,
+     * {@code principal=…} on 5.x). (Topic stats would not tell:
+     * Pulsar names a consumer by the role of the connection, the proxy's, and does not expose a producer's.)
+     */
+    @Test
+    public void behindLegacyProxyBrokerNamesTheClientWithoutItsToken() throws Exception {
+        String topic = topic("role-legacy-proxy");
+        try (PulsarClient client = client(legacyProxy, tenantToken);
+             Producer<String> producer = client.newProducer(Schema.STRING).topic(topic).create()) {
+            producer.send("hello");
+        }
+        String tenantRole = role(support, tenantToken);
+        String logs = broker.getLogs();
+        List<String> creations = logs.lines().filter(line -> line.contains("Created new producer") && line.contains(topic)).toList();
+        assertTrue(creations.toString(), creations.stream().anyMatch(line -> line.contains(tenantRole)));
+        assertFalse("the broker logs the tenant's token", logs.contains(tenantToken));
     }
 
     private static void assertProducesAndConsumesInItsNamespaceOnly(GenericContainer<?> proxy, String topic) throws Exception {
