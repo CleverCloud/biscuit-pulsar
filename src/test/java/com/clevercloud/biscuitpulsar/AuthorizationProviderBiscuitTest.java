@@ -16,6 +16,7 @@ import org.apache.pulsar.common.policies.data.PolicyName;
 import org.apache.pulsar.common.policies.data.PolicyOperation;
 import org.apache.pulsar.common.policies.data.TopicOperation;
 import org.biscuitsec.biscuit.token.Biscuit;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.lang.reflect.Field;
@@ -43,6 +44,14 @@ import static org.junit.Assert.assertTrue;
 public class AuthorizationProviderBiscuitTest {
     private final BiscuitTestSupport support = BiscuitTestSupport.randomRoot();
     private final AuthorizationProviderBiscuit provider = new AuthorizationProviderBiscuit();
+
+    /** These tests are not about the run limit: one that a loaded machine does not reach. */
+    @Before
+    public void initializeProvider() throws Exception {
+        ServiceConfiguration conf = support.conf();
+        conf.getProperties().setProperty(AuthorizationProviderBiscuit.CONF_BISCUIT_RUNLIMITS_MAX_TIME, "5000");
+        provider.initialize(conf, mock(PulsarResources.class));
+    }
 
     /** The usual tenant scope: one namespace and every topic in it. */
     private String namespaceScope() {
