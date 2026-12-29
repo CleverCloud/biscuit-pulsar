@@ -88,6 +88,36 @@ public class AuthorizationProviderBiscuitTest {
         assertFalse(topicOp(role, NS + "/topicForbidden", TopicOperation.PRODUCE));
     }
 
+    /** A tenant may read back the replicated-subscription status it may set, in its namespace only. */
+    @Test
+    public void testTenantReadsAndSetsReplicatedSubscriptionStatus() throws Exception {
+        String role = support.authed(support.adminBiscuit(namespaceScope()));
+
+        assertTrue(topicOp(role, TOPIC_PATH, TopicOperation.GET_REPLICATED_SUBSCRIPTION_STATUS));
+        assertTrue(topicOp(role, TOPIC_PATH, TopicOperation.SET_REPLICATED_SUBSCRIPTION_STATUS));
+        assertFalse(topicOp(role, TENANT + "/namespaceForbidden/" + TOPIC, TopicOperation.GET_REPLICATED_SUBSCRIPTION_STATUS));
+    }
+
+    /** Topic properties: a tenant reads and removes them, but may not write them (see BiscuitTopicOperation). */
+    @Test
+    public void testTenantRemovesButDoesNotWriteTopicProperties() throws Exception {
+        String role = support.authed(support.adminBiscuit(namespaceScope()));
+
+        assertTrue(topicOp(role, TOPIC_PATH, TopicOperation.GET_METADATA));
+        assertTrue(topicOp(role, TOPIC_PATH, TopicOperation.DELETE_METADATA));
+        assertFalse(topicOp(role, TOPIC_PATH, TopicOperation.UPDATE_METADATA));
+        assertFalse(topicOp(role, TENANT + "/namespaceForbidden/" + TOPIC, TopicOperation.DELETE_METADATA));
+    }
+
+    /** Trimming only drops what retention no longer keeps: a tenant may trim its topics, not another namespace's. */
+    @Test
+    public void testTenantTrimsItsTopics() throws Exception {
+        String role = support.authed(support.adminBiscuit(namespaceScope()));
+
+        assertTrue(topicOp(role, TOPIC_PATH, TopicOperation.TRIM_TOPIC));
+        assertFalse(topicOp(role, TENANT + "/namespaceForbidden/" + TOPIC, TopicOperation.TRIM_TOPIC));
+    }
+
     @Test
     public void testProduceAndNotConsumeOnTopic() throws Exception {
         String role = support.authed(support.adminBiscuit(topicOperationCheck(TopicName.get(TOPIC_PATH), TopicOperation.PRODUCE)));
@@ -277,6 +307,40 @@ public class AuthorizationProviderBiscuitTest {
         assertTrue(provider.allowClusterPolicyOperationAsync("cluster", jwtRole, PolicyName.NAMESPACE_ISOLATION, PolicyOperation.READ, null).get());
         assertTrue(provider.allowBrokerOperationAsync("cluster", "broker-1", BrokerOperation.LIST_BROKERS, jwtRole, null).get());
         assertFalse(provider.isSuperUser(jwtRole, null, null).get());
+    }
+
+    /** The default provider of Pulsar 5, which has {@code copyPermissionsAsync}; the compile target's does not. */
+    public static class CopyingDefaultProvider extends PulsarAuthorizationProvider {
+        TopicName copiedFrom;
+        TopicName copiedTo;
+
+        public CompletableFuture<Void> copyPermissionsAsync(TopicName sourceTopicName, TopicName targetTopicName) {
+            copiedFrom = sourceTopicName;
+            copiedTo = targetTopicName;
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    @Test
+    public void testMigrationCopiesTheGrantsOfNonBiscuitRolesThroughTheDefaultProvider() throws Exception {
+        CopyingDefaultProvider defaultProvider = new CopyingDefaultProvider();
+        Field field = AuthorizationProviderBiscuit.class.getDeclaredField("defaultProvider");
+        field.setAccessible(true);
+        field.set(provider, defaultProvider);
+        TopicName regular = TopicName.get("persistent://" + NS + "/migrated");
+        // topic:// (the scalable domain) is unknown to the compile target: any second name shows the forwarding
+        TopicName scalable = TopicName.get("persistent://" + NS + "/migrated-target");
+
+        provider.copyPermissionsAsync(regular, scalable).get();
+
+        assertEquals(regular, defaultProvider.copiedFrom);
+        assertEquals(scalable, defaultProvider.copiedTo);
+    }
+
+    @Test
+    public void testCopyOfPermissionsIsANoOpWhenTheDefaultProviderHasNone() throws Exception {
+        mockDefaultProvider();
+        assertNull(provider.copyPermissionsAsync(TopicName.get("persistent://" + NS + "/a"), TopicName.get("persistent://" + NS + "/b")).get());
     }
 
     private static void assertRefused(CompletableFuture<?> future) {

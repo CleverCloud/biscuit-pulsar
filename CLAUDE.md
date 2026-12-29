@@ -29,7 +29,9 @@ Pulsar standalone container (Testcontainers) with the built jar and the README's
 `biscuitAcceptLegacyRole=true` and sends it admin requests the way a proxy forwards them; it is what shows the
 rolling-upgrade settings working on each Pulsar line. `ProxyIT` puts three real Pulsar proxies in front of a broker:
 one identified by its token, one by a TLS client certificate, and one that runs the released 4.0.4 jar
-(`copy-legacy-jar` in `pom.xml`), the binary side of a rolling upgrade. CI runs them as a matrix (4.0.4, latest 4.0 patch,
+(`copy-legacy-jar` in `pom.xml`), the binary side of a rolling upgrade. `ScalableTopicIT` (5.x images only,
+skipped below) migrates a topic to a scalable one with a topic-scoped biscuit over REST, then produces and consumes
+on it with the image's own `pulsar-client`, which uses the V5 client for `topic://` names. CI runs them as a matrix (4.0.4, latest 4.0 patch,
 latest 4.x release, latest 5.x release); there is no canary job until a 6.0 milestone exists.
 
 Tests are JUnit 4 (`org.junit.Test`), with AssertJ and Mockito available. `LegacyRoleSettingsTest` holds the
@@ -155,4 +157,4 @@ Pulsar client `Authentication` that sends the biscuit as command data and as an
 - Changes that affect what operators install or configure go in `UPGRADING.md`, per version.
 - `pulsar.version` drives the `pulsar-client`, `pulsar-common` and `pulsar-broker-common` artifacts.
 - The provider overrides the cluster/broker authorization hooks added in Pulsar 4.0, so the built jar
-  only loads on 4.x and later brokers (verified on 4.0.4, 4.0.14, 4.2.5 and 5.0.0; 3.x fails with `NoClassDefFoundError`).
+  only loads on 4.x and later brokers (verified on 4.0.4, 4.0.14, 4.2.5, 5.0.0 and 5.0.2; 3.x fails with `NoClassDefFoundError`).

@@ -1,5 +1,38 @@
 # Upgrading
 
+## From 4.1.x to 4.2.0
+
+On Pulsar 5.0 and later, a biscuit may now grant `migrate_to_scalable` (PIP-475: `POST
+/admin/v2/scalable/{tenant}/{namespace}/{topic}/migrate`), which was super-user only. Like every whitelisted
+operation, a token that is not restricted by a `topic_operation` check gets it: a tenant's token can then migrate
+the topics it can reach. The migration cannot be undone, terminates the regular topic (v4 producers fail with
+`TopicTerminatedError`; with `?force=true` even while they are connected), and is not coordinated across
+geo-replicated clusters. To keep it out of a tenant's token, attenuate that token with:
+
+```
+check if topic_operation($op), $op != "migrate_to_scalable" or namespace_operation($op)
+```
+
+Only on tenant tokens: super-user requests (tenants, clusters, brokers, functions, and the super-user fallback of
+every other request) carry neither fact, so this check would refuse them all to an admin token.
+
+Changing the auto split/merge policy of a scalable topic or namespace (`scalable_topic_auto_scale_write`, the
+`autoScalePolicy` endpoints) stays super-user only: Pulsar lets that override replace the broker's
+`scalableTopicMaxSegments` rather than capping it. Reading it (`scalable_topic_auto_scale_read`) is allowed.
+
+A biscuit may also grant `get_replicated_subscription_status`, the read of the replicated-subscription status
+it could already set (`set_replicated_subscription_status`): tokens that may set it can now read it back. It may grant `trim_topic` too (`POST …/trim`), which deletes at once
+the ledgers that every subscription has consumed and that retention no longer keeps, as the broker does on its own. And it may grant `delete_metadata`, the removal of a topic property (`DELETE
+…/properties`); writing one (`update_metadata`) stays super-user only, because Pulsar lets it overwrite the
+reserved `pulsar.topic.epoch` property, and a value that is not a number keeps the topic from loading again.
+
+Topic-level grants that non-biscuit roles (JWT, grants made before this provider) hold on the regular topic are
+copied to the scalable topic by Pulsar's default provider, as without this plugin.
+
+A token scoped to a topic keeps its rights on the scalable topic: the `topic(...)` fact carries tenant, namespace
+and name, not the domain, so `persistent://t/ns/x` and `topic://t/ns/x` are the same fact. 4.x brokers never ask
+for the operation; nothing changes on them.
+
 ## From 4.0.x to 4.1.0
 
 4.1.0 changes the role of a client authenticated with a biscuit. Until 4.0.x the role was `biscuit:<token>`. From
