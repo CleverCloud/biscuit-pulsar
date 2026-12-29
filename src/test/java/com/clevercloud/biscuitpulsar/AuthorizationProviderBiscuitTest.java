@@ -98,6 +98,17 @@ public class AuthorizationProviderBiscuitTest {
         assertFalse(topicOp(role, TENANT + "/namespaceForbidden/" + TOPIC, TopicOperation.GET_REPLICATED_SUBSCRIPTION_STATUS));
     }
 
+    /** Topic properties: a tenant reads and removes them, but may not write them (see BiscuitTopicOperation). */
+    @Test
+    public void testTenantRemovesButDoesNotWriteTopicProperties() throws Exception {
+        String role = support.authed(support.adminBiscuit(namespaceScope()));
+
+        assertTrue(topicOp(role, TOPIC_PATH, TopicOperation.GET_METADATA));
+        assertTrue(topicOp(role, TOPIC_PATH, TopicOperation.DELETE_METADATA));
+        assertFalse(topicOp(role, TOPIC_PATH, TopicOperation.UPDATE_METADATA));
+        assertFalse(topicOp(role, TENANT + "/namespaceForbidden/" + TOPIC, TopicOperation.DELETE_METADATA));
+    }
+
     /** Trimming only drops what retention no longer keeps: a tenant may trim its topics, not another namespace's. */
     @Test
     public void testTenantTrimsItsTopics() throws Exception {

@@ -28,6 +28,11 @@ public enum BiscuitTopicOperation {
 
     GET_STATS,
     GET_METADATA,
+    // UPDATE_METADATA: Pulsar lets it overwrite the reserved pulsar.topic.epoch property, which the broker parses
+    // as a long when it loads the topic; a bad value keeps the topic from loading again, and the properties API
+    // needs a loaded topic, so only an edit of the metadata store repairs it.
+    // removing a property: PULSAR.SHADOW_SOURCE is protected by the broker
+    DELETE_METADATA,
     GET_BACKLOG_SIZE,
 
     SET_REPLICATED_SUBSCRIPTION_STATUS,
