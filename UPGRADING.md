@@ -16,6 +16,10 @@ check if topic_operation($op), $op != "migrate_to_scalable" or namespace_operati
 Only on tenant tokens: super-user requests (tenants, clusters, brokers, functions, and the super-user fallback of
 every other request) carry neither fact, so this check would refuse them all to an admin token.
 
+Changing the auto split/merge policy of a scalable topic or namespace (`scalable_topic_auto_scale_write`, the
+`autoScalePolicy` endpoints) stays super-user only: Pulsar lets that override replace the broker's
+`scalableTopicMaxSegments` rather than capping it. Reading it (`scalable_topic_auto_scale_read`) is allowed.
+
 A biscuit may also grant `get_replicated_subscription_status`, the read of the replicated-subscription status
 it could already set (`set_replicated_subscription_status`): tokens that may set it can now read it back.
 

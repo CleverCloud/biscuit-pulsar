@@ -48,6 +48,9 @@ public final class BiscuitPolicyOperation {
             // PolicyName.ALLOW_CUSTOM_METRIC_LABELS,
             // PolicyName.CLUSTER_MIGRATION,
             // PolicyName.NAMESPACE_ISOLATION,
+            // PolicyName.SCALABLE_TOPIC_AUTO_SCALE (Pulsar 5): a topic or namespace override replaces the broker's
+            // scalableTopicMaxSegments instead of being capped by it, so a tenant could lift the operator's ceiling
+            // on segments. Not in the 4.x compile target either, so it would be listed by name.
     ));
 
     public static final Set<String> WHITELISTED_POLICIES_ACTIONS = POLICIES.stream()
