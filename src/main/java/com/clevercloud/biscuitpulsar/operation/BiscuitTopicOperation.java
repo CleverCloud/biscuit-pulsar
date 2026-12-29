@@ -32,6 +32,8 @@ public enum BiscuitTopicOperation {
 
     SET_REPLICATED_SUBSCRIPTION_STATUS,
     GET_REPLICATED_SUBSCRIPTION_STATUS,
+    // deletes only ledgers every subscription has consumed and retention no longer keeps
+    TRIM_TOPIC,
     // Pulsar 5.0 (PIP-475): irreversible, it terminates the regular topic. Matched by name, so the jar
     // still loads on 4.x brokers, which never ask for it.
     MIGRATE_TO_SCALABLE,

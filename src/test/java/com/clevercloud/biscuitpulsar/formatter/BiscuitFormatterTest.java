@@ -18,6 +18,6 @@ public class BiscuitFormatterTest {
 
     @Test
     public void testTopicOperations() {
-        assertEquals("[\"lookup\",\"produce\",\"consume\",\"compact\",\"expire_messages\",\"offload\",\"peek_messages\",\"reset_cursor\",\"skip\",\"terminate\",\"get_bundle_range\",\"subscribe\",\"get_subscriptions\",\"unsubscribe\",\"get_stats\",\"get_metadata\",\"get_backlog_size\",\"set_replicated_subscription_status\",\"get_replicated_subscription_status\",\"migrate_to_scalable\"]", topicOperations);
+        assertEquals("[\"lookup\",\"produce\",\"consume\",\"compact\",\"expire_messages\",\"offload\",\"peek_messages\",\"reset_cursor\",\"skip\",\"terminate\",\"get_bundle_range\",\"subscribe\",\"get_subscriptions\",\"unsubscribe\",\"get_stats\",\"get_metadata\",\"get_backlog_size\",\"set_replicated_subscription_status\",\"get_replicated_subscription_status\",\"trim_topic\",\"migrate_to_scalable\"]", topicOperations);
     }
 }

@@ -98,6 +98,15 @@ public class AuthorizationProviderBiscuitTest {
         assertFalse(topicOp(role, TENANT + "/namespaceForbidden/" + TOPIC, TopicOperation.GET_REPLICATED_SUBSCRIPTION_STATUS));
     }
 
+    /** Trimming only drops what retention no longer keeps: a tenant may trim its topics, not another namespace's. */
+    @Test
+    public void testTenantTrimsItsTopics() throws Exception {
+        String role = support.authed(support.adminBiscuit(namespaceScope()));
+
+        assertTrue(topicOp(role, TOPIC_PATH, TopicOperation.TRIM_TOPIC));
+        assertFalse(topicOp(role, TENANT + "/namespaceForbidden/" + TOPIC, TopicOperation.TRIM_TOPIC));
+    }
+
     @Test
     public void testProduceAndNotConsumeOnTopic() throws Exception {
         String role = support.authed(support.adminBiscuit(topicOperationCheck(TopicName.get(TOPIC_PATH), TopicOperation.PRODUCE)));

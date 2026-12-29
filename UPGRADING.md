@@ -21,7 +21,8 @@ Changing the auto split/merge policy of a scalable topic or namespace (`scalable
 `scalableTopicMaxSegments` rather than capping it. Reading it (`scalable_topic_auto_scale_read`) is allowed.
 
 A biscuit may also grant `get_replicated_subscription_status`, the read of the replicated-subscription status
-it could already set (`set_replicated_subscription_status`): tokens that may set it can now read it back.
+it could already set (`set_replicated_subscription_status`): tokens that may set it can now read it back. It may grant `trim_topic` too (`POST …/trim`), which deletes at once
+the ledgers that every subscription has consumed and that retention no longer keeps, as the broker does on its own.
 
 Topic-level grants that non-biscuit roles (JWT, grants made before this provider) hold on the regular topic are
 copied to the scalable topic by Pulsar's default provider, as without this plugin.
