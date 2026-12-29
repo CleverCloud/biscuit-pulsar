@@ -118,6 +118,46 @@ public class AuthorizationProviderBiscuitTest {
         assertFalse(topicOp(role, TENANT + "/namespaceForbidden/" + TOPIC, TopicOperation.TRIM_TOPIC));
     }
 
+    /**
+     * A token of its own root with these checks, authenticated. Each token of {@link #testReadmeExamples} has its
+     * own fixture: built from one shared symbol table, a second token with the same new names would not carry
+     * them, and its checks would never hold (see {@link BiscuitTestSupport#attenuate}).
+     */
+    private static String readmeToken(String... checks) throws Exception {
+        BiscuitTestSupport own = BiscuitTestSupport.randomRoot();
+        return own.authed(own.adminBiscuit(checks));
+    }
+
+    /** The attenuations the README gives, as written there (with this test's tenant, namespace and topic). */
+    @Test
+    public void testReadmeExamples() throws Exception {
+        String topic = "\"" + TENANT + "\", \"" + NAMESPACE + "\", \"" + TOPIC + "\"";
+
+        String producer = readmeToken("check if topic(" + topic + "), topic_operation(\"produce\")");
+        assertTrue(topicOp(producer, TOPIC_PATH, TopicOperation.PRODUCE));
+        assertTrue(topicOp(producer, TOPIC_PATH, TopicOperation.LOOKUP));
+        assertFalse(topicOp(producer, TOPIC_PATH, TopicOperation.CONSUME));
+        assertFalse(topicOp(producer, NS + "/other", TopicOperation.PRODUCE));
+
+        // a lookup names no subscription: a check that requires one refuses it, so the client cannot connect
+        String subscriptionOnly = readmeToken("check if topic(" + topic + "), topic_operation(\"consume\"), subscription(\"billing\")");
+        assertTrue(topicOp(subscriptionOnly, TOPIC_PATH, TopicOperation.CONSUME, subscription(subscriptionOnly, "billing")));
+        assertFalse(topicOp(subscriptionOnly, TOPIC_PATH, TopicOperation.LOOKUP));
+
+        String consumer = readmeToken("check if topic(" + topic + "), topic_operation(\"lookup\") or topic(" + topic + "), topic_operation(\"consume\"), subscription(\"billing\")");
+        assertTrue(topicOp(consumer, TOPIC_PATH, TopicOperation.LOOKUP));
+        assertTrue(topicOp(consumer, TOPIC_PATH, TopicOperation.CONSUME, subscription(consumer, "billing")));
+        assertFalse(topicOp(consumer, TOPIC_PATH, TopicOperation.CONSUME, subscription(consumer, "other")));
+        assertFalse(topicOp(consumer, TOPIC_PATH, TopicOperation.PRODUCE));
+
+        String expired = readmeToken("check if namespace(\"" + TENANT + "\", \"" + NAMESPACE + "\") or topic(\"" + TENANT + "\", \"" + NAMESPACE + "\", $topic)", "check if time($time), $time <= 2020-01-01T00:00:00Z");
+        assertFalse(topicOp(expired, TOPIC_PATH, TopicOperation.PRODUCE));
+        String valid = readmeToken("check if namespace(\"" + TENANT + "\", \"" + NAMESPACE + "\") or topic(\"" + TENANT + "\", \"" + NAMESPACE + "\", $topic)", "check if time($time), $time <= 2100-01-01T00:00:00Z");
+        assertTrue(topicOp(valid, TOPIC_PATH, TopicOperation.PRODUCE));
+        assertTrue(namespaceOp(valid, NS, NamespaceOperation.CREATE_TOPIC));
+        assertFalse(namespaceOp(valid, TENANT + "/other", NamespaceOperation.CREATE_TOPIC));
+    }
+
     @Test
     public void testProduceAndNotConsumeOnTopic() throws Exception {
         String role = support.authed(support.adminBiscuit(topicOperationCheck(TopicName.get(TOPIC_PATH), TopicOperation.PRODUCE)));
