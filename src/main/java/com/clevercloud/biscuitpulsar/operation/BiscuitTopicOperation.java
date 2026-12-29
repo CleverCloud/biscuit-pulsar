@@ -31,6 +31,7 @@ public enum BiscuitTopicOperation {
     GET_BACKLOG_SIZE,
 
     SET_REPLICATED_SUBSCRIPTION_STATUS,
+    GET_REPLICATED_SUBSCRIPTION_STATUS,
     // Pulsar 5.0 (PIP-475): irreversible, it terminates the regular topic. Matched by name, so the jar
     // still loads on 4.x brokers, which never ask for it.
     MIGRATE_TO_SCALABLE,

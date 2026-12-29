@@ -88,6 +88,16 @@ public class AuthorizationProviderBiscuitTest {
         assertFalse(topicOp(role, NS + "/topicForbidden", TopicOperation.PRODUCE));
     }
 
+    /** A tenant may read back the replicated-subscription status it may set, in its namespace only. */
+    @Test
+    public void testTenantReadsAndSetsReplicatedSubscriptionStatus() throws Exception {
+        String role = support.authed(support.adminBiscuit(namespaceScope()));
+
+        assertTrue(topicOp(role, TOPIC_PATH, TopicOperation.GET_REPLICATED_SUBSCRIPTION_STATUS));
+        assertTrue(topicOp(role, TOPIC_PATH, TopicOperation.SET_REPLICATED_SUBSCRIPTION_STATUS));
+        assertFalse(topicOp(role, TENANT + "/namespaceForbidden/" + TOPIC, TopicOperation.GET_REPLICATED_SUBSCRIPTION_STATUS));
+    }
+
     @Test
     public void testProduceAndNotConsumeOnTopic() throws Exception {
         String role = support.authed(support.adminBiscuit(topicOperationCheck(TopicName.get(TOPIC_PATH), TopicOperation.PRODUCE)));

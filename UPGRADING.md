@@ -16,6 +16,9 @@ check if topic_operation($op), $op != "migrate_to_scalable" or namespace_operati
 Only on tenant tokens: super-user requests (tenants, clusters, brokers, functions, and the super-user fallback of
 every other request) carry neither fact, so this check would refuse them all to an admin token.
 
+A biscuit may also grant `get_replicated_subscription_status`, the read of the replicated-subscription status
+it could already set (`set_replicated_subscription_status`): tokens that may set it can now read it back.
+
 Topic-level grants that non-biscuit roles (JWT, grants made before this provider) hold on the regular topic are
 copied to the scalable topic by Pulsar's default provider, as without this plugin.
 
