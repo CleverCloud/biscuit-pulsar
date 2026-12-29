@@ -118,7 +118,7 @@ PulsarClient client = PulsarClient.builder()
 # unit tests + integration tests (a real Pulsar broker via Testcontainers, needs Docker) + build
 mvn clean install
 
-# integration tests against another broker image (CI runs 4.0.4, 4.0.14, 4.2.5 and 5.0.0)
+# integration tests against another broker image (CI runs 4.0.4, 4.0.14, 4.2.5 and 5.0.2)
 mvn clean install -Dpulsar.image=apachepulsar/pulsar:4.0.14
 
 # unit tests only

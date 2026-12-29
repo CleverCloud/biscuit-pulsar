@@ -20,6 +20,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.naming.AuthenticationException;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
@@ -377,6 +378,30 @@ public class AuthorizationProviderBiscuit implements AuthorizationProvider {
     @Override
     public CompletableFuture<Void> removePermissionsAsync(TopicName topicName) {
         return CompletableFuture.completedFuture(null);
+    }
+
+    /**
+     * Pulsar 5 migration of a regular topic to a scalable one: the topic-level grants of the regular topic, which
+     * only non-biscuit roles can hold (they predate this provider, or a JWT role relies on them), are copied by the
+     * default provider so those roles keep their access on the scalable topic. Biscuit roles need nothing: the
+     * {@code topic} fact carries no domain. Not an {@code @Override}: the method does not exist on 4.x, where the
+     * broker never calls it, and the default provider of the compile target lacks it, hence the reflection.
+     */
+    @SuppressWarnings("unchecked")
+    public CompletableFuture<Void> copyPermissionsAsync(TopicName sourceTopicName, TopicName targetTopicName) {
+        Method copy;
+        try {
+            copy = defaultProvider.getClass().getMethod("copyPermissionsAsync", TopicName.class, TopicName.class);
+        } catch (NoSuchMethodException e) {
+            return CompletableFuture.completedFuture(null);
+        }
+        try {
+            return (CompletableFuture<Void>) copy.invoke(defaultProvider, sourceTopicName, targetTopicName);
+        } catch (InvocationTargetException e) {
+            return CompletableFuture.failedFuture(e.getCause());
+        } catch (IllegalAccessException e) {
+            return CompletableFuture.failedFuture(e);
+        }
     }
 
     @Override

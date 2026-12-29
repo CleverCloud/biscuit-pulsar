@@ -37,7 +37,7 @@ jobs:
           - "4.0.4"   # what the platform runs (keep in sync with the deployed version)
           - "4.0.14"  # latest patch of the 4.0 LTS line
           - "4.2.5"   # latest 4.x release, the compile target in pom.xml
-          - "5.0.0"   # latest release
+          - "5.0.2"   # latest release, the only line with scalable topics (ScalableTopicIT)
     steps:
       - name: Checkout
         uses: actions/checkout@v7

@@ -279,6 +279,40 @@ public class AuthorizationProviderBiscuitTest {
         assertFalse(provider.isSuperUser(jwtRole, null, null).get());
     }
 
+    /** The default provider of Pulsar 5, which has {@code copyPermissionsAsync}; the compile target's does not. */
+    public static class CopyingDefaultProvider extends PulsarAuthorizationProvider {
+        TopicName copiedFrom;
+        TopicName copiedTo;
+
+        public CompletableFuture<Void> copyPermissionsAsync(TopicName sourceTopicName, TopicName targetTopicName) {
+            copiedFrom = sourceTopicName;
+            copiedTo = targetTopicName;
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    @Test
+    public void testMigrationCopiesTheGrantsOfNonBiscuitRolesThroughTheDefaultProvider() throws Exception {
+        CopyingDefaultProvider defaultProvider = new CopyingDefaultProvider();
+        Field field = AuthorizationProviderBiscuit.class.getDeclaredField("defaultProvider");
+        field.setAccessible(true);
+        field.set(provider, defaultProvider);
+        TopicName regular = TopicName.get("persistent://" + NS + "/migrated");
+        // topic:// (the scalable domain) is unknown to the compile target: any second name shows the forwarding
+        TopicName scalable = TopicName.get("persistent://" + NS + "/migrated-target");
+
+        provider.copyPermissionsAsync(regular, scalable).get();
+
+        assertEquals(regular, defaultProvider.copiedFrom);
+        assertEquals(scalable, defaultProvider.copiedTo);
+    }
+
+    @Test
+    public void testCopyOfPermissionsIsANoOpWhenTheDefaultProviderHasNone() throws Exception {
+        mockDefaultProvider();
+        assertNull(provider.copyPermissionsAsync(TopicName.get("persistent://" + NS + "/a"), TopicName.get("persistent://" + NS + "/b")).get());
+    }
+
     private static void assertRefused(CompletableFuture<?> future) {
         ExecutionException refused = assertThrows(ExecutionException.class, future::get);
         assertEquals(AuthorizationProviderBiscuit.PERMISSION_MANAGEMENT_DISABLED, refused.getCause().getMessage());
