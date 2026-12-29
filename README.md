@@ -2,15 +2,15 @@
 
 [![Tests](https://github.com/clevercloud/biscuit-pulsar/actions/workflows/java_ci.yml/badge.svg)](https://github.com/CleverCloud/biscuit-pulsar/actions/workflows/java_ci.yml)
 
-[![Central Version](https://img.shields.io/maven-central/v/com.clever-cloud/biscuit-pulsar)](https://mvnrepository.com/artifact/com.clever-cloud/biscuit-pulsar)
-[![Nexus Version](https://img.shields.io/nexus/r/com.clever-cloud/biscuit-pulsar?server=https%3A%2F%2Fs01.oss.sonatype.org)](https://search.maven.org/artifact/com.clever-cloud/biscuit-pulsar)
+[![Central Version](https://img.shields.io/maven-central/v/com.clever-cloud/biscuit-pulsar)](https://central.sonatype.com/artifact/com.clever-cloud/biscuit-pulsar)
 
 ## Requirements
 
 `biscuit-pulsar` needs `protobuf` 3.25.x (the version pinned by both Pulsar and biscuit-java).
 
-Since 4.0.0 the plugins require Pulsar **4.x** brokers (they implement the cluster/broker
-authorization hooks Pulsar 4.0 introduced, so the classes no longer load on 3.x).
+Since 4.0.0 the plugins require Pulsar **4.x or 5.x** brokers (they implement the cluster/broker
+authorization hooks Pulsar 4.0 introduced, so the classes no longer load on 3.x). They are tested on 4.0.4,
+4.0.14, 4.2.5 and 5.0.2.
 
 Run at least Pulsar 4.0.14, 4.2.5 or 5.0.0: earlier brokers have authorization bugs that biscuit tokens cannot
 block (October 2026 advisories, see [UPGRADING.md](UPGRADING.md#pulsar-4014-on-the-nodes-october-2026-security-release)).
@@ -46,7 +46,7 @@ In your `broker.conf` | `proxy.conf` | `standalone.conf`:
 # Enable authentication
 authenticationEnabled=true
 
-# Autentication provider name list, which is comma separated list of class names
+# Authentication provider name list, which is comma separated list of class names
 authenticationProviders=com.clevercloud.biscuitpulsar.AuthenticationProviderBiscuit
 
 # Enforce authorization
@@ -72,6 +72,53 @@ sed -i -e "s/@@BISCUIT_PUBLIC_ROOT_KEY@@/$1/" broker.conf
 sed -i -e "s/@@BISCUIT_PUBLIC_ROOT_KEY@@/$1/" proxy.conf
 sed -i -e "s/@@BISCUIT_PUBLIC_ROOT_KEY@@/$1/" standalone.conf
 ```
+
+## Tokens
+
+A token is authorized when its authority block carries `right("admin")` and every check of its attenuation blocks
+holds for the request. For each request the provider adds facts that describe it:
+
+| Fact | When |
+|---|---|
+| `namespace("tenant", "ns")` | namespace operations and namespace policies |
+| `topic("tenant", "ns", "topic")` | topic operations and topic policies; the topic is the logical name, without `-partition-N`, and without its domain, so `persistent://`, `non-persistent://` and `topic://` (scalable) names are the same fact |
+| `namespace_operation("…")`, `topic_operation("…")` | the operation, lowercase: `produce`, `consume`, `create_topic`, `retention_write`… |
+| `subscription("…")` | requests that name a subscription |
+| `time(…)` | always (`set_time()`), for expiry checks |
+
+A lookup also carries `topic_operation("produce")` and `topic_operation("consume")`, so a token that may produce or
+consume may look the topic up.
+
+A token without attenuation is a super-user. Typical attenuations (`AuthorizationProviderBiscuitTest#testReadmeExamples`
+runs them):
+
+```
+// one namespace and every topic in it
+check if namespace("tenant", "ns") or topic("tenant", "ns", $topic)
+
+// produce on one topic only
+check if topic("tenant", "ns", "orders"), topic_operation("produce")
+
+// consume with one subscription; the lookup that precedes the subscribe names no subscription, so it is allowed
+// on its own
+check if topic("tenant", "ns", "orders"), topic_operation("lookup")
+      or topic("tenant", "ns", "orders"), topic_operation("consume"), subscription("billing")
+
+// expiry
+check if time($time), $time <= 2027-01-01T00:00:00Z
+```
+
+A token can only be granted what the provider whitelists:
+
+- topic operations: `BiscuitTopicOperation` (produce, consume, lookup, subscriptions, stats, compaction, offload,
+  terminate, trim, reading and deleting topic properties, and on Pulsar 5 `migrate_to_scalable`: read
+  [UPGRADING.md](UPGRADING.md) before granting it);
+- namespace operations: `BiscuitNamespaceOperation` (create, list and delete topics, clear backlog, unsubscribe);
+- policies: `<policy>_read` for every policy, `<policy>_write` for those of `BiscuitPolicyOperation`.
+
+Everything else is super-user only: tenants, clusters, brokers, functions, unloading, bundles, writing topic
+properties, and the policies left out of the whitelist (replication, offload, the producer, consumer and topic
+quotas, scalable-topic auto-scaling…). Commented-out entries in those classes say why some are excluded.
 
 ## Permissions
 
@@ -118,8 +165,9 @@ PulsarClient client = PulsarClient.builder()
 # unit tests + integration tests (a real Pulsar broker via Testcontainers, needs Docker) + build
 mvn clean install
 
-# integration tests against another broker image (CI runs 4.0.4, 4.0.14, 4.2.5 and 5.0.2)
-mvn clean install -Dpulsar.image=apachepulsar/pulsar:4.0.14
+# integration tests against another broker image (CI runs 4.0.4, 4.0.14, 4.2.5 and 5.0.2;
+# ScalableTopicIT runs on 5.x images only)
+mvn clean install -Dpulsar.image=apachepulsar/pulsar:5.0.2
 
 # unit tests only
 mvn clean install -DskipITs
@@ -138,7 +186,8 @@ mvn versions:set -DnewVersion=<NEW-VERSION>
 
 Commit and tag the version. Then push and create a **GitHub release**.
 
-Finally, publishing to Nexus and Maven Central is **automatically triggered by creating a GitHub release** using GitHub Actions.
+Publishing to Maven Central (through the Sonatype Central Portal) is **automatically triggered by creating a
+GitHub release**, by the `deploy_to_central.yml` workflow.
 
 ```bash
 mvn versions:set -DnewVersion=<NEW-VERSION With Minor +1 and -SNAPSHOT>
