@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo/biscuit-pulsar.svg" width="470" alt="biscuit-pulsar: internet traffic goes through a Biscuit token and comes out as clean Pulsar lines">
+</p>
+
 # Pulsar Biscuit Authentication & Authorization plugins
 
 [![Tests](https://github.com/clevercloud/biscuit-pulsar/actions/workflows/java_ci.yml/badge.svg)](https://github.com/CleverCloud/biscuit-pulsar/actions/workflows/java_ci.yml)
